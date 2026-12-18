@@ -1,0 +1,10 @@
+*.exe
+*.old
+*.new
+*.zip
+settings.txt
+moves.txt
+selftest.txt
+shot.png
+timers.png
+bench.txt
