@@ -9,6 +9,7 @@ COOLDOWN CALLER (Windows 10 / 11)
 
 Right Shift = open/hide the window (the app must already be running)
 F6 = auto clicker on/off (off by default)   F7 = start/stop   F8 = move/lock overlays
+Shift+F7 = next profile (make them on the Profiles page, each has its own moves and settings)
 
 While watching, the app only reads the part of the screen you pick. Find automatically
 looks at your whole main screen once. It collects nothing about you. The only thing it does

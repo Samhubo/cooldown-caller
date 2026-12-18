@@ -65,7 +65,7 @@ class Settings
     public bool StyleTimers = true;
     public bool Voice = true, Toggle = false, RobloxOnly = true, RightToo = false, Timers = true, Keys = true;
     public Point TimerPos = new Point(60, 200), KeyPos = new Point(60, 100);
-    static string File_ { get { return Path.Combine(Application.StartupPath, "settings.txt"); } }
+    string File_;
 
     public void Save()
     {
@@ -90,11 +90,11 @@ class Settings
     }
     string saved; // private, so it is not written as a setting
 
-    public static Settings Load()
+    public static Settings Load(string file)
     {
-        var s = new Settings();
-        if (!File.Exists(File_)) return s;
-        foreach (var line in File.ReadAllLines(File_))
+        var s = new Settings { File_ = file };
+        if (!File.Exists(file)) return s;
+        foreach (var line in File.ReadAllLines(file))
         {
             var kv = line.Split('=');
             var f = kv.Length == 2 ? typeof(Settings).GetField(kv[0]) : null;
@@ -234,6 +234,81 @@ static class Reader
         name = Clean(m.Groups["name"].Value);
         return double.TryParse(m.Groups["sec"].Value.Replace(" ", "").Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out seconds)
             && seconds > 0 && seconds <= 300;
+    }
+}
+
+// Each profile is a folder with its own settings.txt and moves.txt.
+static class Profiles
+{
+    public static string Root = Path.Combine(Application.StartupPath, "profiles");
+    public static string Active = "Main";
+
+    static string Folder(string name) { return Path.Combine(Root, name); }
+    static string ActiveFile { get { return Path.Combine(Root, "active.txt"); } }
+    public static string MovesFile { get { return Path.Combine(Folder(Active), "moves.txt"); } }
+
+    public static List<string> All()
+    {
+        var names = new List<string>();
+        if (Directory.Exists(Root)) foreach (var d in Directory.GetDirectories(Root)) names.Add(Path.GetFileName(d));
+        if (names.Count == 0) names.Add(Active);
+        names.Sort(StringComparer.OrdinalIgnoreCase);
+        return names;
+    }
+
+    // First start: whatever was set up before profiles existed becomes the profile "Main".
+    public static Settings Open()
+    {
+        try
+        {
+            if (!Directory.Exists(Root) || Directory.GetDirectories(Root).Length == 0)
+            {
+                Directory.CreateDirectory(Folder("Main"));
+                CopyFiles(Path.GetDirectoryName(Root), Folder("Main"));
+            }
+            if (File.Exists(ActiveFile)) Active = File.ReadAllText(ActiveFile).Trim();
+            if (Problem(Active) != null || !Directory.Exists(Folder(Active))) Active = All()[0];
+        }
+        catch (IOException) { } catch (UnauthorizedAccessException) { } // read-only folder: works, but cannot save
+        return Load();
+    }
+    public static Settings Load()
+    {
+        var s = Settings.Load(Path.Combine(Folder(Active), "settings.txt"));
+        if (s.KeySize == 0) s.KeySize = Math.Max(30, Math.Min(140, 58 * s.Scale / 100));
+        return s;
+    }
+    static void CopyFiles(string from, string to)
+    {
+        foreach (var f in new[] { "settings.txt", "moves.txt" })
+            if (File.Exists(Path.Combine(from, f))) File.Copy(Path.Combine(from, f), Path.Combine(to, f), true);
+    }
+
+    // Why a name cannot be used as a folder, or null if it can.
+    public static string Problem(string name)
+    {
+        if (name.Trim().Length == 0) return "Type a name first.";
+        if (name.Length > 24) return "That name is too long (24 letters at most).";
+        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name != name.Trim().TrimEnd('.') || Regex.IsMatch(name, @"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", RegexOptions.IgnoreCase)) return "Windows does not allow that name. Try plain letters and numbers.";
+        return null;
+    }
+    static void Free(string name)
+    {
+        var why = Problem(name) ?? (Directory.Exists(Folder(name)) ? "There is already a profile called " + name + "." : null);
+        if (why != null) throw new InvalidOperationException(why);
+    }
+    public static void Use(string name) { Active = name; File.WriteAllText(ActiveFile, name); }
+    public static void Create(string name) { Free(name); Directory.CreateDirectory(Folder(name)); CopyFiles(Folder(Active), Folder(name)); }
+    public static void Rename(string from, string to)
+    {
+        Free(to); Directory.Move(Folder(from), Folder(to));
+        if (from == Active) Use(to);
+    }
+    public static void Delete(string name)
+    {
+        if (name == Active) throw new InvalidOperationException("Switch to another profile before deleting this one.");
+        foreach (var f in new[] { "settings.txt", "moves.txt", "settings.txt.tmp" }) File.Delete(Path.Combine(Folder(name), f));
+        Directory.Delete(Folder(name)); // only removes an empty folder, so nothing else can be lost
     }
 }
 
@@ -426,6 +501,19 @@ class Chip : Control
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
+class ProfileButton : Button
+{
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent.BackColor);
+        Ui.Round(g, new Rectangle(0, 0, Width - 1, Height - 1), 9, Card.Edge); Ui.Round(g, new Rectangle(1, 1, Width - 3, Height - 3), 8, Card.Fill);
+        Ui.Round(g, new Rectangle(10, 11, 28, 28), 7, Ui.Accent);
+        using (var f = new Font("Segoe UI Semibold", 10)) TextRenderer.DrawText(g, Text.Substring(0, Math.Min(1, Text.Length)).ToUpperInvariant(), f, new Rectangle(10, 11, 28, 28), Color.Black, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        using (var f = new Font("Segoe UI", 7)) TextRenderer.DrawText(g, "PROFILE", f, new Point(45, 9), Color.Gray);
+        using (var f = new Font("Segoe UI Semibold", 9.5f)) TextRenderer.DrawText(g, Text, f, new Rectangle(45, 22, Width - 52, 20), Color.White, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3));
+    }
+}
 class NavItem : Button
 {
     public string Icon, Badge = ""; public bool Selected; bool hover;
@@ -497,7 +585,8 @@ class Slider : Control
 class MainForm : Form
 {
     static readonly Color Back = Color.FromArgb(14, 14, 16), Panel_ = Color.FromArgb(30, 30, 36), Accent = Color.FromArgb(165, 148, 249), Red = Color.FromArgb(255, 70, 100);
-    readonly Settings cfg = Settings.Load();
+    Settings cfg = Profiles.Open();
+    readonly List<Action> refresh = new List<Action>(); // brings every control in line with cfg
     readonly Dictionary<string, Move> moves = new Dictionary<string, Move>();
     readonly SpeechSynthesizer voice = new SpeechSynthesizer();
     readonly List<DateTime> clicks = new List<DateTime>();
@@ -573,29 +662,32 @@ class MainForm : Form
 
         p = Page("Voice", "Hear when your moves are ready.", "\uE767", 168);
         c = CardAt(p, "Callouts", "", 0, 84, 756, 150);
-        Switch_(c, "Say moves out loud", 52, cfg.Voice, v => cfg.Voice = v);
-        Slide(c, "Early warning (seconds, 0 = off)", 98, 0, 10, cfg.Warn, v => cfg.Warn = v);
+        Switch_(c, "Say moves out loud", 52, () => cfg.Voice, v => cfg.Voice = v);
+        Slide(c, "Early warning (seconds, 0 = off)", 98, 0, 10, () => cfg.Warn, v => cfg.Warn = v);
 
         p = Page("Moves", "One move per line, spelled exactly. Close misreads snap to these.", "\uE8FD", 204);
-        var box = new TextBox { Multiline = true, BorderStyle = BorderStyle.None, BackColor = Card.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 11), Bounds = new Rectangle(18, 52, 720, 300), Text = string.Join("\r\n", knownNames) };
+        movesBox = new TextBox { Multiline = true, BorderStyle = BorderStyle.None, BackColor = Card.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 11), Bounds = new Rectangle(18, 52, 720, 300), Text = string.Join("\r\n", knownNames) };
         Put(p, Btn("Save moves", () =>
         {
-            File.WriteAllLines(NamesFile, box.Lines); LoadNames();
-            lock (moves) moves.Clear();
-            status.Text = "Moves saved.";
+            Try(() =>
+            {
+                SaveMoves(); LoadNames();
+                lock (moves) moves.Clear();
+                status.Text = "Moves saved for " + Profiles.Active + ".";
+            });
         }, 140, true), 616, 14);
-        c = CardAt(p, "Your moves", "", 0, 84, 756, 370); c.Controls.Add(box);
+        c = CardAt(p, "Your moves", "", 0, 84, 756, 370); c.Controls.Add(movesBox);
 
         p = Page("Auto clicker", "Hold M1 and it keeps clicking. Let go and it stops.\nQuick taps stay normal clicks. Check your game's rules first.", "\uE8B0", 272);
-        clickerBox = Switch_(p, null, 34, false, v => { clickerOn = v; toggled = toggledRight = false; });
+        clickerBox = Switch_(p, null, 34, () => clickerOn, v => { clickerOn = v; toggled = toggledRight = false; });
         Put(p, new Chip("F6 turns it on / off", 140, 30), 556, 19);
         c = CardAt(p, "Speed", "", 0, 84, 474, 396);
         var big = Txt(cfg.Cps.ToString(), 26, true); Put(c, big, 10, 34); Put(c, Txt("clicks per second", 9, false), 80, 58);
-        c.Controls.Add(new Slider { Pad = 16, Min = 1, Max = 30, Value = Math.Max(1, Math.Min(30, cfg.Cps)), Changed = v => { cfg.Cps = v; big.Text = v.ToString(); }, Bounds = new Rectangle(8, 84, 458, 28), AccessibleName = "Clicks per second" });
+        c.Controls.Add(Follow(() => cfg.Cps, v => big.Text = v.ToString(), new Slider { Pad = 16, Min = 1, Max = 30, Changed = v => { cfg.Cps = v; big.Text = v.ToString(); }, Bounds = new Rectangle(8, 84, 458, 28), AccessibleName = "Clicks per second" }));
         Put(c, Txt("1", 8, false), 14, 110); Put(c, Txt("15", 8, false), 224, 110); Put(c, Txt("30", 8, false), 440, 110);
         Put(c, Txt("Wind-up", 10, true), 16, 134);
         var ramp = new Canvas { Bounds = new Rectangle(16, 200, 442, 36) };
-        Segments(c, 160, new[] { "Fast", "Medium", "Slow" }, cfg.Wind, v => { cfg.Wind = v; ramp.Invalidate(); });
+        Segments(c, 160, new[] { "Fast", "Medium", "Slow" }, () => cfg.Wind, v => { cfg.Wind = v; ramp.Invalidate(); });
         c.Controls.Add(ramp);
         ramp.Paint += (s, e) =>
         {
@@ -606,16 +698,15 @@ class MainForm : Form
             using (var pen = new Pen(Color.Silver, 1.5f)) e.Graphics.DrawLines(pen, line);
         };
         Put(c, Txt("Mode", 10, true), 16, 244);
-        Segments(c, 270, new[] { "Hold", "Toggle" }, cfg.Toggle ? 1 : 0, v => { cfg.Toggle = v == 1; toggled = toggledRight = false; });
-        Switch_(c, "Also auto-click M2", 320, cfg.RightToo, v => { cfg.RightToo = v; toggledRight = false; });
-        Switch_(c, "Only click inside Roblox", 356, cfg.RobloxOnly, v => cfg.RobloxOnly = v);
+        Segments(c, 270, new[] { "Hold", "Toggle" }, () => cfg.Toggle ? 1 : 0, v => { cfg.Toggle = v == 1; toggled = toggledRight = false; });
+        Switch_(c, "Also auto-click M2", 320, () => cfg.RightToo, v => { cfg.RightToo = v; toggledRight = false; });
+        Switch_(c, "Only click inside Roblox", 356, () => cfg.RobloxOnly, v => cfg.RobloxOnly = v);
         c = CardAt(p, "Live", "Clicks in the last second", 490, 84, 266, 396);
         liveCps = Txt("0", 26, true); Put(c, liveCps, 10, 60);
         bars = new Canvas { Bounds = new Rectangle(16, 130, 238, 34) }; c.Controls.Add(bars);
         bars.Paint += (s, e) => { int n; lock (clicks) n = clicks.Count; for (int i = 0; i < 30; i++) Ui.Round(e.Graphics, i < n ? new Rectangle(i * 8, 2, 5, 30) : new Rectangle(i * 8, 26, 5, 6), 2, i < n ? Ui.Accent : Card.Edge); };
         m1Chip = new Chip("", 104, 26); Put(c, m1Chip, 16, 182); m2Chip = new Chip("", 104, 26); Put(c, m2Chip, 128, 182);
 
-        if (cfg.KeySize == 0) cfg.KeySize = Math.Max(30, Math.Min(140, 58 * cfg.Scale / 100));
         p = Page("Key display", "Shows your clicks on screen, nice for recording.", "\uE962", 308);
         Put(p, Btn("Move / lock (F8)", ToggleLock, 160, false), 596, 14);
         c = CardAt(p, "Preview", "Click to see the pressed look", 0, 84, 306, 412);
@@ -629,8 +720,8 @@ class MainForm : Form
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             PaintKeys(e.Graphics);
         };
-        Switch_(c, "Show on screen", 308, cfg.Keys, v => cfg.Keys = v);
-        Switch_(c, "Use colors on timers too", 350, cfg.StyleTimers, v => cfg.StyleTimers = v);
+        Switch_(c, "Show on screen", 308, () => cfg.Keys, v => cfg.Keys = v);
+        Switch_(c, "Use colors on timers too", 350, () => cfg.StyleTimers, v => cfg.StyleTimers = v);
 
         var style = CardAt(p, "Style", "", 322, 84, 434, 412);
         Put(style, Txt("PRESETS", 7, false), 17, 40);
@@ -650,18 +741,27 @@ class MainForm : Form
         Swatch(style, "Key", 0, () => cfg.KeyColor, v => cfg.KeyColor = v); Swatch(style, "Pressed", 1, () => cfg.PressedColor, v => cfg.PressedColor = v);
         Swatch(style, "Text", 2, () => cfg.TextColor, v => cfg.TextColor = v); Swatch(style, "Pressed text", 3, () => cfg.PressedText, v => cfg.PressedText = v);
         Swatch(style, "Border", 4, () => cfg.BorderColor, v => cfg.BorderColor = v);
-        Pixels(style, "Size", 262, 30, 140, cfg.KeySize, v => cfg.KeySize = v);
-        Pixels(style, "Roundness", 310, 0, 40, cfg.KeyRound, v => cfg.KeyRound = v);
-        Pixels(style, "Spacing", 358, 0, 30, cfg.KeySpacing, v => cfg.KeySpacing = v);
+        Pixels(style, "Size", 262, 30, 140, () => cfg.KeySize, v => cfg.KeySize = v);
+        Pixels(style, "Roundness", 310, 0, 40, () => cfg.KeyRound, v => cfg.KeyRound = v);
+        Pixels(style, "Spacing", 358, 0, 30, () => cfg.KeySpacing, v => cfg.KeySpacing = v);
 
         p = Page("Timer overlay", "Your cooldowns, wherever you want them.", "\uE916", 344);
         Put(p, Btn("Move / lock (F8)", ToggleLock, 160, false), 596, 14);
         c = CardAt(p, "Appearance", "", 0, 84, 756, 296);
-        Switch_(c, "Show on screen", 56, cfg.Timers, v => cfg.Timers = v);
-        Slide(c, "Background opacity %", 102, 0, 100, cfg.BackOpacity, v => cfg.BackOpacity = v);
-        Slide(c, "Overall opacity %", 148, 20, 100, cfg.Opacity, v => { cfg.Opacity = v; timers.Fade = keys.Fade = v / 100.0; });
-        Slide(c, "Size %", 194, 60, 250, cfg.Scale, v => cfg.Scale = v);
-        Slide(c, "Roundness", 240, 0, 24, cfg.TimerRound, v => cfg.TimerRound = v);
+        Switch_(c, "Show on screen", 56, () => cfg.Timers, v => cfg.Timers = v);
+        Slide(c, "Background opacity %", 102, 0, 100, () => cfg.BackOpacity, v => cfg.BackOpacity = v);
+        Slide(c, "Overall opacity %", 148, 20, 100, () => cfg.Opacity, v => { cfg.Opacity = v; timers.Fade = keys.Fade = v / 100.0; });
+        Slide(c, "Size %", 194, 60, 250, () => cfg.Scale, v => cfg.Scale = v);
+        Slide(c, "Roundness", 240, 0, 24, () => cfg.TimerRound, v => cfg.TimerRound = v);
+
+        p = Page("Profiles", "One for each character or game, with its own moves, area, style and settings.", "\uE77B", 380);
+        Put(p, new Chip("Shift+F7  next profile", 160, 30), 432, 17);
+        Put(p, Btn("New profile", () => { var n = AskName("New profile", ""); if (n != null) Try(() => NewProfile(n)); }, 148, true), 608, 14);
+        profileList = new Panel { Bounds = new Rectangle(0, 84, 760, 410), AutoScroll = true }; p.Controls.Add(profileList);
+        profileButton = new ProfileButton { Bounds = new Rectangle(10, 430, 180, 50) };
+        profileButton.Click += (s, e) => ShowPage(7);
+        side.Controls.Add(profileButton);
+        ListProfiles();
         ShowPage(0);
 
         status.Text = cfg.Area.IsEmpty ? "First: draw a box around your cooldown list." : "Area saved. Press Start watching.";
@@ -725,18 +825,26 @@ class MainForm : Form
         b.Click += (s, e) => act();
         return b;
     }
-    static CheckBox Switch_(Control parent, string text, int y, bool value, Action<bool> set)
+    // Keeps a slider in step with its setting. shown is told the value whenever it is set from the outside.
+    Slider Follow(Func<int> get, Action<int> shown, Slider slider)
+    {
+        Action set = () => { slider.Value = Math.Max(slider.Min, Math.Min(slider.Max, get())); if (shown != null) shown(slider.Value); slider.Invalidate(); };
+        refresh.Add(set); set();
+        return slider;
+    }
+    CheckBox Switch_(Control parent, string text, int y, Func<bool> get, Action<bool> set)
     {
         if (text != null) Put(parent, Txt(text, 10, true), 16, y);
-        var c = new Switch { Checked = value, Size = new Size(44, 24), AccessibleName = text ?? "Auto clicker" };
+        var c = new Switch { Checked = get(), Size = new Size(44, 24), AccessibleName = text ?? "Auto clicker" };
         c.CheckedChanged += (s, e) => set(c.Checked);
+        refresh.Add(() => c.Checked = get());
         Put(parent, c, parent.Width - (text == null ? 48 : 62), text == null ? 22 : y - 1);
         return c;
     }
-    static void Slide(Control parent, string text, int y, int min, int max, int value, Action<int> set)
+    void Slide(Control parent, string text, int y, int min, int max, Func<int> get, Action<int> set)
     {
         Put(parent, Txt(text, 10, true), 16, y);
-        parent.Controls.Add(new Slider { Min = min, Max = max, Value = Math.Max(min, Math.Min(max, value)), Changed = set, Bounds = new Rectangle(parent.Width - 378, y - 5, 360, 30), AccessibleName = text });
+        parent.Controls.Add(Follow(get, null, new Slider { Min = min, Max = max, Changed = set, Bounds = new Rectangle(parent.Width - 378, y - 5, 360, 30), AccessibleName = text }));
     }
     Canvas keyPreview; bool previewDown, previewRight;
     void Swatch(Control parent, string name, int slot, Func<int> get, Action<int> set)
@@ -749,13 +857,12 @@ class MainForm : Form
         };
         Put(parent, b, 16 + slot % 2 * 204, 144 + slot / 2 * 37);
     }
-    void Pixels(Control parent, string text, int y, int min, int max, int value, Action<int> set)
+    void Pixels(Control parent, string text, int y, int min, int max, Func<int> get, Action<int> set)
     {
-        value = Math.Max(min, Math.Min(max, value));
         Put(parent, Txt(text, 9.5f, true), 16, y);
-        var label = new Label { Text = value + " px", ForeColor = Color.Silver, Font = new Font("Segoe UI", 9), TextAlign = ContentAlignment.MiddleRight, Bounds = new Rectangle(338, y, 80, 20) };
+        var label = new Label { ForeColor = Color.Silver, Font = new Font("Segoe UI", 9), TextAlign = ContentAlignment.MiddleRight, Bounds = new Rectangle(338, y, 80, 20) };
         parent.Controls.Add(label);
-        parent.Controls.Add(new Slider { Pad = 16, Min = min, Max = max, Value = value, Bounds = new Rectangle(8, y + 20, 418, 24), AccessibleName = text, Changed = v => { set(v); label.Text = v + " px"; keyPreview.Invalidate(); } });
+        parent.Controls.Add(Follow(get, v => label.Text = v + " px", new Slider { Pad = 16, Min = min, Max = max, Bounds = new Rectangle(8, y + 20, 418, 24), AccessibleName = text, Changed = v => { set(v); label.Text = v + " px"; keyPreview.Invalidate(); } }));
     }
     static void Logo(Graphics g, int size)
     {
@@ -770,7 +877,7 @@ class MainForm : Form
         Put(t, Txt(title, 7, false), 10, 8); Put(t, value, 9, 26);
         return value;
     }
-    static void Segments(Control parent, int y, string[] names, int selected, Action<int> set)
+    void Segments(Control parent, int y, string[] names, Func<int> get, Action<int> set)
     {
         var frame = new Card { Bounds = new Rectangle(16, y, 442, 36) }; parent.Controls.Add(frame);
         var all = new List<RoundButton>(); int w = 434 / names.Length;
@@ -781,7 +888,7 @@ class MainForm : Form
             var b = Btn(names[i], () => { pick(n); set(n); }, w - 2, false); b.Height = 28;
             all.Add(b); Put(frame, b, 4 + i * w, 4);
         }
-        pick(selected);
+        refresh.Add(() => pick(get())); pick(get());
     }
     Button updateButton; Label updateText; Version newVersion;
     void UpdateClick()
@@ -822,6 +929,128 @@ class MainForm : Form
         });
         t.IsBackground = true; t.Start();
     }
+    Panel profileList; ProfileButton profileButton; List<string> profileNames = new List<string>();
+    void ListProfiles()
+    {
+        profileNames = Profiles.All();
+        profileButton.Text = Profiles.Active; profileButton.AccessibleName = "Profile " + Profiles.Active;
+        profileList.SuspendLayout();
+        while (profileList.Controls.Count > 0) profileList.Controls[0].Dispose();
+        for (int i = 0; i < profileNames.Count; i++)
+        {
+            var name = profileNames[i]; bool active = name == Profiles.Active;
+            var row = new Card { Bounds = new Rectangle(0, i * 58, 736, 50) }; profileList.Controls.Add(row);
+            var title = Txt(name, 10.5f, true); title.UseMnemonic = false; Put(row, title, 16, 14);
+            if (active) Put(row, new Chip("Active", 84, 30) { ForeColor = Color.MediumAquamarine, Fill = Color.FromArgb(24, 58, 48) }, 440, 10);
+            else Put(row, Small("Use", () => UseProfile(name), true), 440, 10);
+            Put(row, Small("Rename", () => { var n = AskName("Rename " + name, name); if (n != null && n != name) Try(() => Profiles.Rename(name, n)); }, false), 536, 10);
+            var delete = Small("Delete", () =>
+            {
+                if (MessageBox.Show(this, "Delete the profile \"" + name + "\" with its moves and settings? This can't be undone.", "Delete profile", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes) Try(() => Profiles.Delete(name));
+            }, false);
+            if (!active) Put(row, delete, 632, 10);
+        }
+        profileList.ResumeLayout();
+    }
+    static RoundButton Small(string text, Action act, bool main) { var b = Btn(text, act, 84, main); b.Height = 30; return b; }
+
+    // Runs a profile change, shows what went wrong if it fails, and redraws the list once the click is over.
+    void Try(Action act)
+    {
+        try { act(); }
+        catch (InvalidOperationException ex) { status.Text = ex.Message; }
+        catch (IOException ex) { status.Text = "That didn't work: " + ex.Message; }
+        catch (UnauthorizedAccessException ex) { status.Text = "That didn't work: " + ex.Message; }
+        if (IsHandleCreated) BeginInvoke((Action)ListProfiles);
+    }
+    void NewProfile(string name)
+    {
+        SaveMoves(); SaveSettings();
+        Profiles.Create(name); // starts as a copy of the current one
+        UseProfile(name);
+    }
+    void NextProfile()
+    {
+        if (profileNames.Count < 2) { status.Text = "Make a second profile first."; return; }
+        UseProfile(profileNames[(profileNames.IndexOf(Profiles.Active) + 1) % profileNames.Count]);
+    }
+    void UseProfile(string name)
+    {
+        if (name == Profiles.Active) return;
+        if (finding || testing) { status.Text = "Wait for the reading to finish first."; return; }
+        Try(() =>
+        {
+            SaveMoves(); SaveSettings();
+            Profiles.Use(name);
+            clickerBox.Checked = false; // never carry a running auto clicker into another setup
+            cfg = Profiles.Load();
+            timers.Location = cfg.TimerPos; keys.Location = cfg.KeyPos; timers.Fade = keys.Fade = cfg.Opacity / 100.0;
+            lock (moves) moves.Clear();
+            LoadNames(); movesBox.Text = string.Join("\r\n", knownNames);
+            if (preview.Image != null) { preview.Image.Dispose(); preview.Image = null; testText.Text = ""; }
+            foreach (var r in refresh) r();
+            if (watching && cfg.Area.IsEmpty) ToggleWatch();
+            status.Text = "Now using " + name + (cfg.Area.IsEmpty ? ". Set its cooldown area next." : ".");
+            Say(name);
+            Invalidate(true);
+        });
+    }
+    string AskName(string title, string start)
+    {
+        using (var f = new Form { Text = title, ClientSize = new Size(340, 112), BackColor = Back, ForeColor = Color.White, Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent })
+        {
+            var t = new TextBox { Text = start, MaxLength = 24, Bounds = new Rectangle(16, 18, 308, 28), BackColor = Card.Edge, ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Profile name" };
+            var ok = Btn("Save", () => { }, 100, true); ok.DialogResult = DialogResult.OK;
+            var no = Btn("Cancel", () => { }, 100, false); no.DialogResult = DialogResult.Cancel;
+            f.Controls.Add(t); Put(f, ok, 224, 60); Put(f, no, 116, 60);
+            f.AcceptButton = ok; f.CancelButton = no;
+            return f.ShowDialog(this) == DialogResult.OK ? t.Text.Trim() : null;
+        }
+    }
+
+    // Walks through creating, switching, renaming and deleting on a throwaway folder. Returns what failed, or null.
+    public static string TestProfiles()
+    {
+        UseTestFolder();
+        var f = new MainForm(); var handle = f.Handle;
+        try
+        {
+            if (f.cfg.Cps != 17 || f.knownNames.Length != 2) return "old settings were not taken over";
+            f.NewProfile("Fire");
+            if (Profiles.Active != "Fire" || f.cfg.Cps != 17) return "new profile is not a copy";
+            f.cfg.Cps = 25; f.cfg.Voice = false; f.cfg.Toggle = true; f.timers.Location = new Point(300, 310); f.movesBox.Text = "Fireball"; f.clickerBox.Checked = true;
+            f.UseProfile("Main");
+            if (f.clickerOn) return "auto clicker stayed on";
+            if (f.cfg.Cps != 17 || f.SliderValue("Clicks per second") != 17 || f.cfg.Toggle || f.timers.Location != new Point(70, 80) || f.knownNames.Length != 2) return "Main was changed by Fire";
+            f.UseProfile("Fire");
+            if (f.cfg.Cps != 25 || f.SliderValue("Clicks per second") != 25 || !f.cfg.Toggle || f.timers.Location != new Point(300, 310) || f.movesBox.Text != "Fireball") return "Fire was not restored";
+            Profiles.Rename("Fire", "Ice");
+            f.cfg = Profiles.Load();
+            if (Profiles.Active != "Ice" || f.cfg.Cps != 25) return "rename lost the settings";
+            foreach (var bad in new[] { "", "a/b", "..", "con", "main" })
+                try { Profiles.Create(bad); return "accepted the name '" + bad + "'"; } catch (InvalidOperationException) { }
+            try { Profiles.Delete("Ice"); return "deleted the active profile"; } catch (InvalidOperationException) { }
+            Profiles.Delete("Main");
+            if (string.Join(",", Profiles.All().ToArray()) != "Ice") return "delete left something behind";
+            Profiles.Active = "Main"; Profiles.Open();
+            return Profiles.Active == "Ice" ? null : "active profile was not remembered";
+        }
+        finally { f.Unhook(); }
+    }
+    int SliderValue(string name)
+    {
+        foreach (var page in pages) foreach (Control card in page.Controls) foreach (Control c in card.Controls) if (c is Slider && c.AccessibleName == name) return ((Slider)c).Value;
+        return -1;
+    }
+    public static void UseTestFolder()
+    {
+        var home = Path.Combine(Path.GetTempPath(), "cooldowncaller-test-" + Process.GetCurrentProcess().Id + "-" + DateTime.UtcNow.Ticks);
+        Directory.CreateDirectory(home);
+        File.WriteAllText(Path.Combine(home, "settings.txt"), "Cps=17\r\nVoice=False\r\nTimerPos=70,80\r\nArea=1464,838,455,241");
+        File.WriteAllText(Path.Combine(home, "moves.txt"), "Water Dragon\r\nWater Wave");
+        Profiles.Root = Path.Combine(home, "profiles");
+    }
+
     void SaveSettings() { cfg.TimerPos = timers.Location; cfg.KeyPos = keys.Location; cfg.Save(); }
     void FindAuto()
     {
@@ -902,6 +1131,7 @@ class MainForm : Form
     {
         live.Text = watching ? "\u25CF  Watching" : "\u25CF  Paused"; live.ForeColor = watching ? Color.MediumAquamarine : Color.Orange;
         Badge(1, cfg.Area.IsEmpty ? "" : "Set"); Badge(2, cfg.Voice ? "On" : "Off"); Badge(3, knownNames.Length.ToString());
+        Badge(7, profileNames.Count.ToString());
         Badge(4, clickerOn ? "On" : "Off"); Badge(5, cfg.Keys ? "On" : "Off"); Badge(6, cfg.Timers ? "On" : "Off");
         areaSize.Text = cfg.Area.IsEmpty ? "Not set" : cfg.Area.Width + " x " + cfg.Area.Height;
         areaPos.Text = cfg.Area.IsEmpty ? "Not set" : cfg.Area.X + ", " + cfg.Area.Y;
@@ -918,6 +1148,7 @@ class MainForm : Form
         base.OnHandleCreated(e);
         int dark = 1; Native.DwmSetWindowAttribute(Handle, 20, ref dark, 4);
         for (int i = 0; i < 3; i++) Native.RegisterHotKey(Handle, i, 0x4000, (int)System.Windows.Forms.Keys.F6 + i);
+        Native.RegisterHotKey(Handle, 3, 0x4004, (int)System.Windows.Forms.Keys.F7); // Shift+F7
     }
     protected override void WndProc(ref Message m)
     {
@@ -927,6 +1158,7 @@ class MainForm : Form
             if (id == 0) clickerBox.Checked = !clickerBox.Checked;
             if (id == 1) ToggleWatch();
             if (id == 2) ToggleLock();
+            if (id == 3) NextProfile();
         }
         base.WndProc(ref m);
     }
@@ -1043,11 +1275,12 @@ class MainForm : Form
     // A name with a letter or two misread is the same move, not a new one.
     static string Key(string name) { return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", ""); }
 
-    static string NamesFile { get { return Path.Combine(Application.StartupPath, "moves.txt"); } }
+    TextBox movesBox;
+    void SaveMoves() { File.WriteAllLines(Profiles.MovesFile, movesBox.Lines); }
     string[] knownNames = new string[0];
     void LoadNames()
     {
-        if (File.Exists(NamesFile)) knownNames = Array.FindAll(File.ReadAllLines(NamesFile), l => Key(l).Length > 0);
+        knownNames = File.Exists(Profiles.MovesFile) ? Array.FindAll(File.ReadAllLines(Profiles.MovesFile), l => Key(l).Length > 0) : new string[0];
     }
     // The closest name from the list you typed, if one is close enough.
     string Known(string name)
@@ -1288,11 +1521,12 @@ static class Program
         Application.EnableVisualStyles();
         if (args.Length > 0 && args[0] == "--shot")
         {
+            MainForm.UseTestFolder(); Profiles.Open(); foreach (var n in new[] { "Fire", "Water build" }) Profiles.Create(n);
             var f = new MainForm { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, 0) }; f.Show();
             using (var b = new Bitmap(f.Width * 2, f.Height))
             {
                 f.RefreshLive();
-                int[] show = { 0, 5 };
+                int[] show = { 7, 5 };
                 for (int i = 0; i < 2; i++) { f.ShowPage(show[i]); Application.DoEvents(); f.DrawToBitmap(b, new Rectangle(i % 2 * f.Width, i / 2 * f.Height, f.Width, f.Height)); }
                 b.Save("shot.png"); f.ShotTimers(); f.Unhook();
             }
@@ -1347,6 +1581,9 @@ static class Program
                 File.AppendAllText(Path.Combine(Application.StartupPath, "selftest.txt"), "find: " + box + " " + ok);
                 if (!ok) return 2;
             }
+            var wrong = MainForm.TestProfiles();
+            File.AppendAllText(Path.Combine(Application.StartupPath, "selftest.txt"), "\r\nprofiles: " + (wrong ?? "ok"));
+            if (wrong != null) return 3;
             return good == 2 ? 0 : 1;
         }
     }
