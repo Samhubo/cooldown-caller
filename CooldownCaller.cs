@@ -250,7 +250,7 @@ static class Updater
     public static Version Latest()
     {
         System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; // TLS 1.2
-        var ask = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(Repo + "/releases/latest");
+        var ask = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(Repo + "/releases/latest?t=" + DateTime.UtcNow.Ticks); // unique, as GitHub caches the answer for a few minutes
         ask.AllowAutoRedirect = false; ask.Method = "HEAD"; ask.UserAgent = "CooldownCaller"; ask.Timeout = 15000;
         using (var answer = ask.GetResponse())
         {
