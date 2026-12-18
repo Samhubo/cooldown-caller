@@ -77,8 +77,18 @@ class Settings
             if (v is Point) { var p = (Point)v; v = p.X + "," + p.Y; }
             lines.Add(f.Name + "=" + v);
         }
-        try { File.WriteAllLines(File_, lines.ToArray()); } catch (IOException) { }
+        var text = string.Join("\r\n", lines.ToArray());
+        if (text == saved) return;
+        try
+        {
+            // Written next to the real file first, so a crash halfway cannot leave it broken.
+            File.WriteAllText(File_ + ".tmp", text);
+            if (File.Exists(File_)) File.Replace(File_ + ".tmp", File_, null); else File.Move(File_ + ".tmp", File_);
+            saved = text;
+        }
+        catch (IOException) { } catch (UnauthorizedAccessException) { } // tried again a second later
     }
+    string saved; // private, so it is not written as a setting
 
     public static Settings Load()
     {
@@ -671,7 +681,11 @@ class MainForm : Form
         tick.Tick += (s, e) => Tick();
         tick.Start();
         Shown += (s, e) => { new Thread(Updater.CleanUp) { IsBackground = true }.Start(); CheckUpdate(false); };
-        FormClosing += (s, e) => { Unhook(); cfg.TimerPos = timers.Location; cfg.KeyPos = keys.Location; cfg.Save(); };
+        var save = new System.Windows.Forms.Timer { Interval = 1000 };
+        save.Tick += (s, e) => SaveSettings(); // only touches the disk when something changed
+        save.Start();
+        Shown += (s, e) => new Thread(() => { while (!closing) if (Program.ShowMe.WaitOne(1000) && !closing) try { BeginInvoke((Action)ShowWindow_); } catch (InvalidOperationException) { } }) { IsBackground = true }.Start();
+        FormClosing += (s, e) => { Unhook(); SaveSettings(); };
     }
 
     readonly List<Panel> pages = new List<Panel>();
@@ -808,6 +822,7 @@ class MainForm : Form
         });
         t.IsBackground = true; t.Start();
     }
+    void SaveSettings() { cfg.TimerPos = timers.Location; cfg.KeyPos = keys.Location; cfg.Save(); }
     void FindAuto()
     {
         WindowState = FormWindowState.Minimized;
@@ -1238,6 +1253,8 @@ class MainForm : Form
 
 static class Program
 {
+    public static readonly EventWaitHandle ShowMe = new EventWaitHandle(false, EventResetMode.AutoReset, "CooldownCaller.Show");
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -1282,7 +1299,13 @@ static class Program
             return 0;
         }
         Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; // the game always goes first
-        Application.Run(new MainForm());
+        // Two copies would click and talk twice. A second one brings the first forward and quits.
+        bool first;
+        using (var one = new Mutex(false, "CooldownCaller.Running", out first))
+        {
+            if (!first) { ShowMe.Set(); return 0; }
+            Application.Run(new MainForm());
+        } // let go before a restart, so the new version is allowed to open
         if (Updater.Restart != null) Process.Start(Updater.Restart);
         return 0;
     }
