@@ -122,6 +122,39 @@ static class Reader
     static byte[] px = new byte[0];
     static readonly object gate = new object();
 
+    const int Radius = 9; // pixels around a letter that count as its background
+    // Text is brighter than what is right around it, in at least one color. The game world behind it mostly is not.
+    // Returns that difference as black on white, so walls, sand and sky drop out before the text is read.
+    static Bitmap Ink(Bitmap src)
+    {
+        int w = src.Width, h = src.Height; var all = new Rectangle(0, 0, w, h);
+        var p = new byte[w * h * 4];
+        var d = src.LockBits(all, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+        Marshal.Copy(d.Scan0, p, 0, p.Length); src.UnlockBits(d);
+        var diff = new byte[w * h]; var sum = new int[(w + 1) * (h + 1)];
+        for (int c = 0; c < 3; c++)
+        {
+            for (int y = 0; y < h; y++) for (int x = 0, run = 0; x < w; x++) { run += p[(y * w + x) * 4 + c]; sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + run; }
+            for (int y = 0; y < h; y++)
+            {
+                int top = Math.Max(0, y - Radius) * (w + 1), bottom = Math.Min(h, y + Radius + 1) * (w + 1), rows = (bottom - top) / (w + 1);
+                for (int x = 0; x < w; x++)
+                {
+                    int left = Math.Max(0, x - Radius), right = Math.Min(w, x + Radius + 1);
+                    int v = p[(y * w + x) * 4 + c] - (sum[bottom + right] - sum[bottom + left] - sum[top + right] + sum[top + left]) / (rows * (right - left));
+                    if (v > diff[y * w + x]) diff[y * w + x] = (byte)v;
+                }
+            }
+        }
+        var count = new int[256]; foreach (var v in diff) count[v]++;
+        int peak = 255; for (int seen = 0; peak > 60 && (seen += count[peak]) < w * h / 200; peak--) { }
+        double low = peak * 0.15, span = peak - low;
+        for (int i = 0; i < diff.Length; i++) { byte v = (byte)(255 - Math.Max(0, Math.Min(255, (diff[i] - low) * 255 / span))); p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = v; p[i * 4 + 3] = 255; }
+        var ink = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+        d = ink.LockBits(all, ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb); Marshal.Copy(p, 0, d.Scan0, p.Length); ink.UnlockBits(d);
+        return ink;
+    }
+
     static List<OcrWord> Words(Bitmap src, out double k)
     {
         if (engine == null) engine = OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language("en-US"));
@@ -129,23 +162,20 @@ static class Reader
         if (engine == null) throw new InvalidOperationException("Windows has no OCR language installed. Add English under Settings > Time & Language > Language.");
         k = Math.Min(3.0, (double)OcrEngine.MaxImageDimension / Math.Max(src.Width, src.Height));
         int w = (int)(src.Width * k), h = (int)(src.Height * k);
-        using (var big = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+        using (var ink = Ink(src))
+        using (var big = new Bitmap(w, h, PixelFormat.Format32bppRgb))
         {
             using (var g = Graphics.FromImage(big))
             {
                 g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                g.DrawImage(src, 0, 0, w, h);
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.DrawImage(ink, 0, 0, w, h);
             }
-            // Bright or coloured text on a dark box becomes black on white, which OCR reads far better.
             var data = big.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, big.PixelFormat);
             if (px.Length != data.Stride * h) px = new byte[data.Stride * h];
             Marshal.Copy(data.Scan0, px, 0, px.Length);
             big.UnlockBits(data);
-            for (int i = 0; i < px.Length; i += 4)
-            {
-                byte v = (byte)(255 - Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])));
-                px[i] = px[i + 1] = px[i + 2] = v; px[i + 3] = 255;
-            }
+            for (int i = 3; i < px.Length; i += 4) px[i] = 255;
         }
         var buffer = Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(px);
         var words = new List<OcrWord>();
@@ -171,7 +201,14 @@ static class Reader
         foreach (var row in rows)
         {
             row.Sort((a, b) => a.BoundingRect.X.CompareTo(b.BoundingRect.X));
-            text.Add(string.Join(" ", row.ConvertAll(w => w.Text).ToArray()));
+            var line = new System.Text.StringBuilder(row[0].Text);
+            for (int i = 1; i < row.Count; i++)
+            {
+                var a = row[i - 1]; var b = row[i];
+                bool split = TimePart.IsMatch(a.Text) && TimePart.IsMatch(b.Text) && b.BoundingRect.X - a.BoundingRect.Right < Math.Max(a.BoundingRect.Height, b.BoundingRect.Height) * 0.45;
+                line.Append(split ? "" : " ").Append(b.Text); // "1" and "5.6s" right next to each other are one time
+            }
+            text.Add(line.ToString());
         }
         return text;
     }
@@ -184,7 +221,7 @@ static class Reader
         var found = new List<Rectangle>();
         foreach (var t in words)
         {
-            if (!Regex.IsMatch(t.Text, @"^\d{1,3}([.,]\d[sS5]?|[sS])$")) continue;
+            if (!Regex.IsMatch(t.Text, "^(" + Digit + "{1,3}[.,]" + Digit + @"[sS5$]?|\d{1,3}[sS])$")) continue;
             var box = Box(t, k); bool named = false;
             foreach (var w in words)
             {
@@ -228,15 +265,36 @@ static class Reader
         return Regex.Replace(t, @"[^A-Za-z0-9' \-]", "").Trim();
     }
 
-    static readonly Regex Row = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+(?<sec>\d{1,3}(\s?[.,]\s?\d)?)\s*[sS5]?$");
-    public static bool Parse(string text, out string name, out double seconds)
+    // Letters that digits are often mistaken for, and what they really are.
+    const string Wrong = "OoQDIiLl|!SsGbBZzTA", Right = "0000111111556682274";
+    const string Digit = @"[0-9OoQDIiLl|!SsGbBZzTA]";
+    // What was understood, for showing to the user.
+    public static string Tidy(List<string> rows, string between)
     {
-        name = null; seconds = 0;
-        var m = Row.Match(text.Trim());
+        var good = new List<string>(); string name; double sec;
+        foreach (var r in rows) if (Parse(r, out name, out sec)) good.Add(name + " " + sec.ToString("0.0", CultureInfo.InvariantCulture) + "s");
+        return string.Join(between, (good.Count > 0 ? good : rows).ToArray());
+    }
+    static readonly Regex TimePart = new Regex("^(" + Digit + @"|[.,:])+[sS$]?$");
+    static readonly Regex Exact = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+(?<a>" + Digit + @"{1,3})\s?[.,:]\s?(?<b>" + Digit + @")\s*[sS5$]?[.,]?$");
+    static readonly Regex Whole = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+(?<a>\d{1,3})\s*[sS$]?$");
+    static double Number(string t)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var c in t) { int n = Wrong.IndexOf(c); sb.Append(n < 0 ? c : Right[n]); }
+        return double.Parse(sb.ToString(), CultureInfo.InvariantCulture);
+    }
+    public static bool Parse(string text, out string name, out double seconds) { bool whole; return Parse(text, out name, out seconds, out whole); }
+    // whole: the time had no decimal point, so it is either whole seconds or the point was missed.
+    public static bool Parse(string text, out string name, out double seconds, out bool whole)
+    {
+        name = null; seconds = 0; text = text.Trim();
+        var m = Exact.Match(text); whole = !m.Success;
+        if (whole) m = Whole.Match(text);
         if (!m.Success) return false;
         name = Clean(m.Groups["name"].Value);
-        return double.TryParse(m.Groups["sec"].Value.Replace(" ", "").Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out seconds)
-            && seconds > 0 && seconds <= 300;
+        seconds = Number(m.Groups["a"].Value) + (whole ? 0 : Number(m.Groups["b"].Value) / 10);
+        return seconds > 0 && seconds <= 300;
     }
 }
 
@@ -369,7 +427,130 @@ static class Updater
     }
 }
 
-class Move { public string Name; public DateTime End; public double Total; public int Seen, Order, Doubts, Retries; public DateTime Doubt; public bool Warned; public Dictionary<string, int> Spellings = new Dictionary<string, int>(); }
+// Turns single readings, some of them wrong, into steady timers.
+// Every reading says when its move will be ready. Right readings agree on that moment, wrong ones are scattered,
+// so a timer is only shown once readings agree, and it always follows the moment most of the recent ones point to.
+class Tracker
+{
+    class Reading { public DateTime End, Other; public double Slack; public bool Split; }
+    class Track : Move { internal List<Reading> Readings = new List<Reading>(); public int Hits, Unsure; public DateTime First, Last; }
+    public readonly Dictionary<string, Move> Moves = new Dictionary<string, Move>();
+    readonly Dictionary<string, int> heard = new Dictionary<string, int>(); // how often each spelling was read
+    readonly Dictionary<string, DateTime> finished = new Dictionary<string, DateTime>();
+    int count;
+
+    public static string Key(string name) { return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", ""); }
+
+    public void Add(List<string> rows, DateTime taken, string[] known, int warn)
+    {
+        var used = new HashSet<Move>(); var left = new List<KeyValuePair<string, Reading>>(); bool any = false;
+        foreach (var row in rows)
+        {
+            string name; double sec; bool whole;
+            if (!Reader.Parse(row, out name, out sec, out whole)) continue;
+            any = true;
+            name = Closest(name, known) ?? name;
+            var r = new Reading { End = taken.AddSeconds(sec), Slack = whole ? 1.1 : 0.4, Split = whole && sec >= 10, Other = taken.AddSeconds(sec / 10) };
+            DateTime done; if (finished.TryGetValue(Key(name), out done) && Math.Abs((r.End - done).TotalSeconds) < 1) continue; // the last moments of one already called
+            int times; heard.TryGetValue(name, out times); heard[name] = times + 1;
+            var track = Find(Key(name), used);
+            if (track == null) { left.Add(new KeyValuePair<string, Reading>(name, r)); continue; }
+            used.Add(track); Count(track, r, taken, warn); track.Name = Spelling(track.Name, known);
+        }
+        foreach (var pair in left)
+        {
+            // Half a name with the same time as a move that was not read this round is that move.
+            Track track = null; var key = Key(pair.Key);
+            foreach (var m in Moves)
+                if (m.Value.Seen >= 2 && !used.Contains(m.Value) && Math.Abs((m.Value.End - pair.Value.End).TotalSeconds) < 0.35 && Distance(m.Key, key) <= m.Key.Length * 0.6) track = (Track)m.Value;
+            if (track == null)
+            {
+                if (key.Length < 3 || Moves.ContainsKey(key)) continue;
+                Moves[key] = track = new Track { Name = Spelling(pair.Key, known), Order = ++count, First = taken, End = pair.Value.End };
+            }
+            used.Add(track); Count(track, pair.Value, taken, warn);
+        }
+        // A name read once or twice and never again was not a move.
+        if (any) foreach (var key in new List<string>(Moves.Keys)) { var t = Moves[key] as Track; if (t != null && t.Hits < 4 && (taken - t.Last).TotalSeconds > 3) Moves.Remove(key); }
+    }
+    public void Finish(string key, Move m) { Moves.Remove(key); if (m.Seen >= 2) { finished[key] = m.End; finished[Key(m.Name)] = m.End; } }
+    public void Clear() { Moves.Clear(); finished.Clear(); }
+    // Read again soon while a timer is not certain, but not forever.
+    public bool Unsettled() { foreach (var m in Moves.Values) { var t = m as Track; if (t != null && t.Unsure > 0 && t.Unsure < 4) return true; } return false; }
+
+    static void Count(Track t, Reading r, DateTime taken, int warn)
+    {
+        t.Hits++; t.Last = taken; t.Readings.Add(r); if (t.Readings.Count > 8) t.Readings.RemoveAt(0);
+        double best = 0; int votes = 0; var end = t.End; double slack = 0;
+        foreach (var from in t.Readings)
+            for (int side = 0; side < (from.Split ? 2 : 1); side++)
+            {
+                var at = side == 0 ? from.End : from.Other; double wide = side == 0 ? from.Slack : 0.4, score = 0, weight = 1; int n = 0;
+                var exact = new List<DateTime>(); var rough = new List<DateTime>();
+                for (int i = t.Readings.Count - 1; i >= 0; i--, weight *= 0.85)
+                {
+                    var o = t.Readings[i];
+                    bool main = Math.Abs((o.End - at).TotalSeconds) <= Math.Max(wide, o.Slack), other = !main && o.Split && Math.Abs((o.Other - at).TotalSeconds) <= 0.4;
+                    if (!main && !other) continue;
+                    n++; score += main ? weight : weight * 0.9; (main && o.Slack > 1 ? rough : exact).Add(main ? o.End : o.Other);
+                }
+                if (score <= best + 0.001) continue;
+                var agreed = exact.Count > 0 ? exact : rough; agreed.Sort();
+                best = score; votes = n; end = agreed[agreed.Count / 2]; slack = exact.Count > 0 ? 0.25 : 0.8;
+            }
+        if (votes < 2) { t.Unsure++; return; }
+        bool fits = Math.Abs((r.End - end).TotalSeconds) <= r.Slack || r.Split && Math.Abs((r.Other - end).TotalSeconds) <= 0.4;
+        t.Unsure = fits ? 0 : t.Unsure + 1;
+        bool first = t.Seen < 2; double moved = (end - t.End).TotalSeconds;
+        if (first || Math.Abs(moved) > slack) t.End = end; // smaller differences are reading noise
+        if (first || Math.Abs(moved) > 1) { t.Total = Math.Max(0.5, (end - (first ? t.First : taken)).TotalSeconds); t.Warned = (end - taken).TotalSeconds <= warn; }
+        t.Seen = votes;
+    }
+    Track Find(string key, HashSet<Move> used)
+    {
+        Track best = null; int far = Math.Max(1, key.Length / 4) + 1;
+        foreach (var m in Moves)
+        {
+            if (used.Contains(m.Value) || !(m.Value is Track)) continue;
+            int d = Math.Min(Distance(m.Key, key), Distance(Key(m.Value.Name), key));
+            if (d < far) { far = d; best = (Track)m.Value; }
+        }
+        return best;
+    }
+    // Without a move list, the spelling that was read most often is taken.
+    string Spelling(string name, string[] known)
+    {
+        if (Array.IndexOf(known, name) >= 0) return name;
+        string key = Key(name), best = name; int most; heard.TryGetValue(name, out most);
+        foreach (var h in heard) if (h.Value > most && Distance(Key(h.Key), key) <= Math.Max(1, key.Length / 4)) { best = h.Key; most = h.Value; }
+        return best;
+    }
+    // The closest name from the list, if one is close enough.
+    public static string Closest(string name, string[] known)
+    {
+        string key = Key(name), best = null; int far = Math.Max(1, key.Length / 4) + 1;
+        foreach (var k in known) { int d = Distance(Key(k), key); if (d < far) { far = d; best = k.Trim(); } }
+        return best;
+    }
+    // How many letters have to change to get from one word to the other.
+    public static int Distance(string a, string b)
+    {
+        var d = new int[b.Length + 1];
+        for (int j = 0; j <= b.Length; j++) d[j] = j;
+        for (int i = 1; i <= a.Length; i++)
+        {
+            int diagonal = d[0]; d[0] = i;
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int up = d[j];
+                d[j] = Math.Min(Math.Min(d[j] + 1, d[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+                diagonal = up;
+            }
+        }
+        return d[b.Length];
+    }
+}
+class Move { public string Name; public DateTime End; public double Total; public int Seen, Order; public bool Warned; }
 
 class Overlay : Form
 {
@@ -706,14 +887,13 @@ class MainForm : Form, IMessageFilter
     static readonly Color Panel_ = Color.FromArgb(30, 30, 36), Red = Color.FromArgb(255, 70, 100);
     Settings cfg = Profiles.Open();
     readonly List<Action> refresh = new List<Action>(); // brings every control in line with cfg
-    readonly Dictionary<string, Move> moves = new Dictionary<string, Move>();
+    readonly Tracker tracker = new Tracker(); Dictionary<string, Move> moves { get { return tracker.Moves; } }
     readonly SpeechSynthesizer voice = new SpeechSynthesizer();
     readonly List<DateTime> clicks = new List<DateTime>();
     readonly Overlay timers, keys;
     Label status, seen;
     Button watchButton;
     CheckBox clickerBox;
-    int order;
     volatile bool watching, clickerOn, down, rightDown, toggled, toggledRight, inGame, closing, finding;
     DateTime downAt, rightAt;
     int ownId = Process.GetCurrentProcess().Id, frontPid = -1; string frontName = "";
@@ -1122,7 +1302,7 @@ class MainForm : Form, IMessageFilter
             clickerBox.Checked = false; // never carry a running auto clicker into another setup
             cfg = Profiles.Load();
             timers.Location = cfg.TimerPos; keys.Location = cfg.KeyPos; timers.Fade = keys.Fade = cfg.Opacity / 100.0;
-            lock (moves) moves.Clear();
+            lock (moves) tracker.Clear();
             LoadNames(); ListMoves();
             if (preview.Image != null) { preview.Image.Dispose(); preview.Image = null; testText.Text = ""; }
             foreach (var r in refresh) r();
@@ -1458,7 +1638,7 @@ class MainForm : Form, IMessageFilter
     {
         if (!watching && cfg.Area.IsEmpty) { status.Text = "Draw the cooldown area first."; return; }
         watching = !watching;
-        lock (moves) moves.Clear();
+        lock (moves) tracker.Clear();
         LoadNames();
         watchButton.Text = watching ? "Stop watching (F7)" : "Start watching (F7)";
         status.Text = watching ? (timers.Bounds.IntersectsWith(cfg.Area) ? "Watching. The timer overlay covers the cooldown area: press F8 and drag it away." : "Watching.") : "Paused.";
@@ -1495,11 +1675,7 @@ class MainForm : Form, IMessageFilter
     }
 
     // Timers run on their own clock, so quick reads are only needed while a new or changed cooldown is being confirmed.
-    bool Unsettled()
-    {
-        lock (moves) foreach (var m in moves.Values) if (m.Seen < 2 && m.Retries++ < 2 || m.Doubts > 0) return true;
-        return false;
-    }
+    bool Unsettled() { lock (moves) return tracker.Unsettled(); }
     void WatchLoop()
     {
         while (!closing)
@@ -1520,37 +1696,12 @@ class MainForm : Form, IMessageFilter
                     if (testing)
                     {
                         testing = false;
-                        var copy = new Bitmap(shot); var found = string.Join("\n", rows.ToArray());
+                        var copy = new Bitmap(shot); var found = Reader.Tidy(rows, "\n");
                         BeginInvoke((Action)(() => ShowTest(copy, found)));
                     }
                 }
-                if (watching) lock (moves)
-                    foreach (var row in rows)
-                    {
-                        string name; double sec;
-                        if (!Reader.Parse(row, out name, out sec)) continue;
-                        var known = Known(name);
-                        if (known != null) name = known;
-                        var key = Key(name);
-                        var end = taken.AddSeconds(sec);
-                        Move mv;
-                        if (!moves.TryGetValue(key, out mv)) mv = Similar(key);
-                        if (mv == null) moves[key] = mv = new Move { Name = name, Total = sec, End = end, Order = ++order, Warned = sec <= cfg.Warn };
-                        mv.Seen++;
-                        int times; mv.Spellings.TryGetValue(name, out times);
-                        mv.Spellings[name] = ++times;
-                        int shown; mv.Spellings.TryGetValue(mv.Name, out shown);
-                        if (known != null || times > shown) mv.Name = name;
-                        // The countdown runs on its own clock. Small differences are reading noise and are ignored;
-                        // a big one has to show up three times in a row before it is believed.
-                        double slack = sec == Math.Floor(sec) ? 1.2 : 0.4;
-                        if (Math.Abs((end - mv.End).TotalSeconds) <= slack) { mv.Doubts = 0; continue; }
-                        mv.Doubts = mv.Doubts > 0 && Math.Abs((end - mv.Doubt).TotalSeconds) <= slack ? mv.Doubts + 1 : 1;
-                        mv.Doubt = end;
-                        if (mv.Doubts < 3) continue;
-                        mv.End = end; mv.Total = sec; mv.Doubts = 0; mv.Warned = sec <= cfg.Warn;
-                    }
-                BeginInvoke((Action)(() => seen.Text = rows.Count == 0 ? "Read nothing in the area." : "Read: " + string.Join(", ", rows.ToArray())));
+                if (watching) lock (moves) tracker.Add(rows, taken, knownNames, cfg.Warn);
+                BeginInvoke((Action)(() => seen.Text = rows.Count == 0 ? "Read nothing in the area." : "Read: " + Reader.Tidy(rows, ", ")));
             }
             catch (Exception ex)
             {
@@ -1563,15 +1714,14 @@ class MainForm : Form, IMessageFilter
         }
     }
 
-    // A name with a letter or two misread is the same move, not a new one.
-    static string Key(string name) { return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", ""); }
+    static string Key(string name) { return Tracker.Key(name); }
 
     TextBox moveBox; Panel moveList;
     void SaveMoves(string[] names)
     {
         File.WriteAllLines(Profiles.MovesFile, names);
         LoadNames(); ListMoves();
-        lock (moves) moves.Clear();
+        lock (moves) tracker.Clear();
     }
     void AddMove()
     {
@@ -1612,41 +1762,6 @@ class MainForm : Form, IMessageFilter
     {
         knownNames = File.Exists(Profiles.MovesFile) ? Array.FindAll(File.ReadAllLines(Profiles.MovesFile), l => Key(l).Length > 0) : new string[0];
     }
-    // The closest name from the list you typed, if one is close enough.
-    string Known(string name)
-    {
-        string key = Key(name), best = null;
-        int bestDistance = Math.Max(1, key.Length / 4) + 1;
-        foreach (var candidate in knownNames)
-        {
-            int d = Distance(Key(candidate), key);
-            if (d < bestDistance) { bestDistance = d; best = candidate.Trim(); }
-        }
-        return best;
-    }
-    Move Similar(string key)
-    {
-        foreach (var pair in moves)
-            if (Distance(pair.Key, key) <= Math.Max(1, key.Length / 5)) return pair.Value;
-        return null;
-    }
-    static int Distance(string a, string b)
-    {
-        var d = new int[b.Length + 1];
-        for (int j = 0; j <= b.Length; j++) d[j] = j;
-        for (int i = 1; i <= a.Length; i++)
-        {
-            int diagonal = d[0]; d[0] = i;
-            for (int j = 1; j <= b.Length; j++)
-            {
-                int up = d[j];
-                d[j] = Math.Min(Math.Min(d[j] + 1, d[j - 1] + 1), diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
-                diagonal = up;
-            }
-        }
-        return d[b.Length];
-    }
-
     void Say(string text) { if (cfg.Voice) { voice.SpeakAsync(text); Pulse(2, 1); } }
 
     void Tick()
@@ -1660,7 +1775,7 @@ class MainForm : Form, IMessageFilter
                 double left = (m.End - now).TotalSeconds;
                 // A name seen only once is usually a misread, so it is never announced.
                 if (m.Seen >= 2 && !m.Warned && cfg.Warn > 0 && left <= cfg.Warn && left > 0) { m.Warned = true; Say(m.Name + " soon"); }
-                if (left <= 0) { if (m.Seen >= 2) { Say(m.Name + " ready"); Pulse(0, 1); } moves.Remove(key); }
+                if (left <= 0) { if (m.Seen >= 2) { Say(m.Name + " ready"); Pulse(0, 1); } tracker.Finish(key, m); }
             }
         }
         lock (clicks) clicks.RemoveAll(t => (now - t).TotalSeconds > 1);
@@ -1872,6 +1987,58 @@ static class Program
         return 0;
     }
 
+    static string TestReading()
+    {
+        // Times as they really come back from the text recognition.
+        var lines = new[] { "Kunai Throw 4. Is|4.1", "Thrusting Fireball 2.7$|2.7", "Fireball o.6s|0.6", "Kunai Throw L5.Gs|15.6", "Crow Illusion 22,9 s|22.9", "Fireball 2.ss|2.5", "Water Dragon 12s|12" };
+        foreach (var l in lines)
+        {
+            string name; double sec; var p = l.Split('|');
+            if (!Reader.Parse(p[0], out name, out sec) || Math.Abs(sec - double.Parse(p[1], CultureInfo.InvariantCulture)) > 0.01) return p[0] + " became " + sec;
+        }
+        // Half a second between readings. Each line: the readings, then the seconds that should be left after the last one.
+        var runs = new[] {
+            "45s 4.0s 3.5s 3.0s|3.0", "9.5s 9.0s 3.5s 8.0s|8.0", "8.7s 82s 7.7s 72s|7.2", "87s 82s 77s 72s|7.2", // a missed point or a wrong digit
+            "12s 12s 11s 11s 10s|10.3", // a game that only shows whole seconds
+            "5.0s 4.5s 4.0s 20.0s 19.5s 19.0s|19.0" }; // used again before it ran out
+        foreach (var run in runs)
+        {
+            var p = run.Split('|'); var t = new Tracker(); var now = new DateTime(2026, 1, 1); var known = new string[0];
+            foreach (var r in p[0].Split(' ')) { now = now.AddSeconds(0.5); t.Add(new List<string> { "Water Dragon " + r }, now, known, 2); }
+            if (t.Moves.Count != 1) return run + " gave " + t.Moves.Count + " timers";
+            foreach (var m in t.Moves.Values) { double left = (m.End - now).TotalSeconds; if (m.Seen < 2 || Math.Abs(left - double.Parse(p[1], CultureInfo.InvariantCulture)) > 0.7) return run + " gave " + left; }
+        }
+        var once = new Tracker(); once.Add(new List<string> { "Water Dragon 45s" }, DateTime.UtcNow, new string[0], 2);
+        foreach (var m in once.Moves.Values) if (m.Seen >= 2) return "one reading was believed";
+
+        // White outlined text right over a busy, bright background that keeps changing, as in many games.
+        var chance = new Random(7); var fight = new Tracker(); var time = new DateTime(2026, 1, 1);
+        for (int round = 0; round < 8; round++, time = time.AddSeconds(0.5))
+            using (var b = new Bitmap(360, 120))
+            {
+                using (var g = Graphics.FromImage(b))
+                using (var f = new Font("Arial", 17, FontStyle.Bold, GraphicsUnit.Pixel))
+                {
+                    g.Clear(Color.FromArgb(176, 146, 62));
+                    for (int i = 0; i < 500; i++) using (var pen = new Pen(Color.FromArgb(120 + chance.Next(80), 100 + chance.Next(60), 30 + chance.Next(60)), 2)) { int x = chance.Next(360), y = chance.Next(120); g.DrawLine(pen, x, y, x + 24, y + 7); }
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    string[] text = { "Water Dragon", (8.4 - round * 0.5).ToString("0.0", CultureInfo.InvariantCulture) + "s", "Kunai Throw", (18.1 - round * 0.5).ToString("0.0", CultureInfo.InvariantCulture) + "s" };
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int x = i % 2 == 0 ? 20 : 220, y = 20 + i / 2 * 40;
+                        for (int n = 0; n < 9; n++) g.DrawString(text[i], f, Brushes.Black, x + n % 3 - 1, y + n / 3 - 1);
+                        g.DrawString(text[i], f, Brushes.White, x, y);
+                    }
+                }
+                fight.Add(Reader.Read(b), time, new string[0], 2);
+            }
+        var shown = new List<string>();
+        foreach (var m in fight.Moves.Values) if (m.Seen >= 2) shown.Add(m.Name + " " + (m.End - new DateTime(2026, 1, 1)).TotalSeconds.ToString("0", CultureInfo.InvariantCulture));
+        shown.Sort();
+        if (string.Join(", ", shown.ToArray()) != "Kunai Throw 18, Water Dragon 8") return "busy background gave: " + string.Join(", ", shown.ToArray());
+        return null;
+    }
+
     // Draws a fake cooldown list and checks that it is read back.
     static int SelfTest()
     {
@@ -1909,6 +2076,9 @@ static class Program
                 File.AppendAllText(Path.Combine(Application.StartupPath, "selftest.txt"), "find: " + box + " " + ok);
                 if (!ok) return 2;
             }
+            var bad = TestReading();
+            File.AppendAllText(Path.Combine(Application.StartupPath, "selftest.txt"), "\r\nreading: " + (bad ?? "ok"));
+            if (bad != null) return 4;
             var wrong = MainForm.TestProfiles();
             File.AppendAllText(Path.Combine(Application.StartupPath, "selftest.txt"), "\r\nprofiles: " + (wrong ?? "ok"));
             if (wrong != null) return 3;
