@@ -15,6 +15,7 @@ To update later, open **Overview** in the app and click **Check for updates**.
 - Cooldown timers on screen that you can move, resize, recolor and fade
 - Voice callouts when a move is ready, with an optional early warning
 - M1 / M2 / CPS display with color presets
+- Profiles for different characters or games, each with its own moves, area, style and settings
 - Optional auto clicker, off by default (check your game's rules before using it)
 
 | Key | Action |
@@ -23,6 +24,7 @@ To update later, open **Overview** in the app and click **Check for updates**.
 | F6 | Auto clicker on / off |
 | F7 | Start / stop watching |
 | F8 | Move / lock the overlays |
+| Shift+F7 | Switch to the next profile |
 
 ## Privacy
 
