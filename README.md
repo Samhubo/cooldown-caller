@@ -15,6 +15,7 @@ To update later, open **Settings** in the app and click **Check for updates**.
 - Cooldown timers on screen that you can move, resize, recolor and fade
 - Voice callouts when a move is ready, with an optional early warning
 - M1 / M2 / CPS display with color presets that also color the app itself
+- Opens from Windows search, once you switch it on under **Settings**
 - Profiles for different characters or games, each with its own moves, area, style and settings
 - Optional auto clicker, off by default (check your game's rules before using it)
 
