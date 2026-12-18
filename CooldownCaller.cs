@@ -494,6 +494,28 @@ static class Updater
     }
 }
 
+// Windows search finds programs by their Start menu shortcut.
+static class StartMenu
+{
+    public static string Folder = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+    static string Link { get { return Path.Combine(Folder, "Cooldown Caller.lnk"); } }
+    public static bool On { get { return File.Exists(Link); } }
+    static object Call(object on, string what, System.Reflection.BindingFlags how, params object[] with) { return on.GetType().InvokeMember(what, how, null, on, with); }
+    static object Open() { return Call(Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")), "CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, Link); }
+    public static string Target() { return (string)Call(Open(), "TargetPath", System.Reflection.BindingFlags.GetProperty); }
+    public static void Set(bool on)
+    {
+        if (!on) { File.Delete(Link); return; }
+        var link = Open(); var set = System.Reflection.BindingFlags.SetProperty;
+        Call(link, "TargetPath", set, Application.ExecutablePath);
+        Call(link, "WorkingDirectory", set, Application.StartupPath);
+        Call(link, "Description", set, "Calls out your Roblox cooldowns");
+        Call(link, "Save", System.Reflection.BindingFlags.InvokeMethod);
+    }
+    // The app was moved to another folder: point the shortcut at where it is now.
+    public static void Repair() { if (On && !string.Equals(Target(), Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) Set(true); }
+}
+
 // Turns single readings, some of them wrong, into steady timers.
 // Every reading says when its move will be ready. Right readings agree on that moment, wrong ones are scattered,
 // so a timer is only shown once readings agree, and it always follows the moment most of the recent ones point to.
@@ -1119,7 +1141,7 @@ class MainForm : Form, IMessageFilter
         profileButton.Click += (s, e) => ProfileMenu();
         side.Controls.Add(profileButton);
 
-        p = Page("Settings", "Hotkeys and updates.", 372);
+        p = Page("Settings", "Hotkeys, updates and Windows search.", 372);
         c = CardAt(p, "Hotkeys", "", 0, 84, 370, 240);
         string[] hints = { "Right Shift", "Open or hide this window", "F6", "Auto clicker on or off", "F7", "Start or stop watching", "F8", "Move or lock the overlays", "Shift+F7", "Next profile" };
         for (int i = 0; i < 5; i++) { Put(c, new Chip(hints[i * 2], 84, 26), 16, 50 + i * 36); Put(c, Txt(hints[i * 2 + 1], 10, false), 112, 53 + i * 36); }
@@ -1127,6 +1149,9 @@ class MainForm : Form, IMessageFilter
         updateText = new Label { Text = "Your profiles and settings are kept when you update.", ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), Bounds = new Rectangle(14, 64, 340, 40) }; c.Controls.Add(updateText);
         updateButton = Btn("Check for updates", UpdateClick, 190, false); Put(c, updateButton, 16, 112);
         c.Controls.Add(new Label { Text = "The app collects nothing about you. It only goes online to check GitHub for a new version.", ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), Bounds = new Rectangle(14, 178, 340, 44) });
+        c = CardAt(p, "Windows", "", 0, 340, 756, 104);
+        searchBox = Switch_(c, "Show in Windows search", 44, () => StartMenu.On, SetSearch);
+        Put(c, Txt("Press the Windows key and type Cooldown Caller to open the app.", 9, false), 17, 68);
         ListProfiles();
         ShowPage(0);
 
@@ -1148,6 +1173,7 @@ class MainForm : Form, IMessageFilter
         tick.Start();
         DoubleBuffered = true;
         Shown += (s, e) => Application.AddMessageFilter(this);
+        Shown += (s, e) => { try { StartMenu.Repair(); } catch (Exception) { } }; // only a shortcut, never worth stopping for
         Shown += (s, e) => { new Thread(Updater.CleanUp) { IsBackground = true }.Start(); CheckUpdate(false); };
         var save = new System.Windows.Forms.Timer { Interval = 1000 };
         save.Tick += (s, e) => SaveSettings(); // only touches the disk when something changed
@@ -1347,6 +1373,13 @@ class MainForm : Form, IMessageFilter
     static RoundButton Small(string text, Action act, bool main) { var b = Btn(text, act, 84, main); b.Height = 30; return b; }
 
     // Runs a profile change, shows what went wrong if it fails, and redraws the list once the click is over.
+    CheckBox searchBox;
+    void SetSearch(bool on)
+    {
+        if (on == StartMenu.On) return;
+        try { StartMenu.Set(on); status.Text = on ? "Added. It can take a moment to show up in Windows search." : "Removed from Windows search."; }
+        catch (Exception ex) { status.Text = "That didn't work: " + ex.GetBaseException().Message; searchBox.Checked = StartMenu.On; }
+    }
     void Try(Action act)
     {
         try { act(); }
@@ -1407,6 +1440,9 @@ class MainForm : Form, IMessageFilter
         var f = new MainForm(); var handle = f.Handle;
         try
         {
+            f.searchBox.Checked = true;
+            if (!StartMenu.On || StartMenu.Target() != Application.ExecutablePath) return "the Start menu shortcut is wrong: " + f.status.Text;
+            f.searchBox.Checked = false; if (StartMenu.On) return "the Start menu shortcut was not removed";
             if (f.cfg.Cps != 17 || f.knownNames.Length != 2) return "old settings were not taken over";
             f.NewProfile("Fire");
             if (Profiles.Active != "Fire" || f.cfg.Cps != 17) return "new profile is not a copy";
@@ -1440,7 +1476,7 @@ class MainForm : Form, IMessageFilter
         Directory.CreateDirectory(home);
         File.WriteAllText(Path.Combine(home, "settings.txt"), "Cps=17\r\nVoice=False\r\nTimerPos=70,80\r\nArea=1464,838,455,241");
         File.WriteAllText(Path.Combine(home, "moves.txt"), "Water Dragon\r\nWater Wave");
-        Profiles.Root = Path.Combine(home, "profiles");
+        Profiles.Root = Path.Combine(home, "profiles"); StartMenu.Folder = home;
     }
 
     void SaveSettings() { cfg.TimerPos = timers.Location; cfg.KeyPos = keys.Location; cfg.Save(); }
@@ -2015,6 +2051,7 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--search") { StartMenu.Set(true); return 0; } // same as the switch in Settings
         if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
         if (args.Length > 0 && args[0] == "--update") // same as the button, without the window
         {
