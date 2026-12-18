@@ -34,6 +34,9 @@ static class Native
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
     [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref Point at, ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string ids);
     [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
@@ -433,11 +436,21 @@ static class Ui
             path.CloseFigure(); g.DrawPath(pen, path);
         }
     }
-    // The window's whole palette. Amber is only used for the main action and for values that are switched on.
-    public static readonly Color Ground = Rgb(0x2B363D), Deep = Rgb(0x202930), Raised = Rgb(0x40505A), Ink = Rgb(0xEDF1F2), Quiet = Rgb(0xABB8BE), Amber = Rgb(0xF0B03C);
-    public static Font Head(float size) { return new Font("Bahnschrift", size); }
-    public static void Fill(Graphics g, Color color, int x, int y, int w, int h) { using (var b = new SolidBrush(color)) g.FillRectangle(b, x, y, w, h); }
-    public static void Focus(Graphics g, Control c) { using (var p = new Pen(Ink, 2)) g.DrawRectangle(p, 1, 1, c.Width - 2, c.Height - 2); }
+    // The window's colors. All of them come from the "Pressed" color of the style.
+    public static Color Accent, OnAccent, Tint, Side, Line; public static int Theme = -1;
+    static Ui() { SetTheme(0xA594F9); }
+    public static Color Mix(Color a, Color b, double t) { return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t)); }
+    public static double Light(Color c) { return 0.299 * c.R + 0.587 * c.G + 0.114 * c.B; }
+    public static void SetTheme(int rgb)
+    {
+        Theme = rgb; var c = Rgb(rgb);
+        while (Light(c) < 105) c = Mix(c, Color.White, 0.12); // a dark pick still has to be readable on black
+        Accent = c; OnAccent = Light(c) > 135 ? Color.Black : Color.White;
+        Tint = Mix(Color.FromArgb(22, 22, 23), c, 0.28);
+        Side = Mix(Color.FromArgb(11, 11, 12), c, 0.03); Line = Mix(Color.FromArgb(33, 33, 36), c, 0.1);
+        Card.Fill = Mix(Color.FromArgb(19, 19, 20), c, 0.04); Card.Edge = Mix(Color.FromArgb(37, 37, 40), c, 0.07);
+        Grid.SetBack(Mix(Color.FromArgb(6, 6, 7), c, 0.02));
+    }
     public static void Round(Graphics g, Rectangle r, int radius, Color color)
     {
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -451,66 +464,226 @@ static class Ui
         }
     }
 }
+class Card : Panel
+{
+    public static Color Fill, Edge;
+    public Card() { BackColor = Fill; DoubleBuffered = true; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Grid.Under(e.Graphics, this);
+        Ui.Round(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), 9, Edge);
+        Ui.Round(e.Graphics, new Rectangle(1, 1, Width - 3, Height - 3), 8, Fill);
+    }
+}
+// The window's background: thin lines that fade out towards the edges and light up around the mouse.
+static class Grid
+{
+    public static Color Back;
+    public static void SetBack(Color c) { Back = c; if (sheet != null) sheet.Dispose(); sheet = null; }
+    const int Step = 20; public const int Reach = 150;
+    public static Point Mouse; public static float Glow; // 0 is off, 1 is full
+    static Bitmap sheet;
+
+    // The resting grid never changes, so it is drawn once and then only copied.
+    static Bitmap Sheet()
+    {
+        if (sheet != null) return sheet;
+        sheet = new Bitmap(1000, 600, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(sheet))
+        using (var brush = new SolidBrush(Back))
+        {
+            g.Clear(Back);
+            for (int along = 0; along < 1000; along += 4)
+                for (int across = 0; across < 1000; across += Step)
+                {
+                    if (across < 600) Dash(g, brush, along, across, 4, 1);
+                    if (along < 600) Dash(g, brush, across, along, 1, 4);
+                }
+        }
+        return sheet;
+    }
+    static void Dash(Graphics g, SolidBrush brush, int x, int y, int w, int h)
+    {
+        double dx = (x - 600) / 470.0, dy = (y - 340) / 330.0, alpha = 34 * (1 - Math.Sqrt(dx * dx + dy * dy));
+        if (alpha < 1) return;
+        brush.Color = Color.FromArgb((int)alpha, Ui.Mix(Color.White, Ui.Accent, 0.45)); g.FillRectangle(brush, x, y, w, h);
+    }
+
+    // Paints the part of the grid behind a control whose corner is at this place in the window.
+    public static void Draw(Graphics g, Point at, Rectangle clip)
+    {
+        g.DrawImage(Sheet(), clip, new Rectangle(clip.X + at.X, clip.Y + at.Y, clip.Width, clip.Height), GraphicsUnit.Pixel);
+        if (Glow <= 0) return;
+        var seen = new Rectangle(clip.X + at.X, clip.Y + at.Y, clip.Width, clip.Height);
+        using (var brush = new SolidBrush(Back))
+            for (int a = Mouse.X - Reach; a < Mouse.X + Reach; a += 10)
+                for (int b = Mouse.Y - Reach; b < Mouse.Y + Reach; b += 10)
+                {
+                    int x = a - a % 10, y = b - b % 10; // pieces of ten pixels, lined up with the grid
+                    double dx = x + 5 - Mouse.X, dy = y + 5 - Mouse.Y, near = 1 - Math.Sqrt(dx * dx + dy * dy) / Reach;
+                    if (near <= 0) continue;
+                    brush.Color = Color.FromArgb((int)(120 * near * near * Glow), Ui.Accent);
+                    if (y % Step == 0 && seen.IntersectsWith(new Rectangle(x, y, 10, 1))) g.FillRectangle(brush, x - at.X, y - at.Y, 10, 1);
+                    if (x % Step == 0 && seen.IntersectsWith(new Rectangle(x, y, 1, 10))) g.FillRectangle(brush, x - at.X, y - at.Y, 1, 10);
+                }
+    }
+    static Point Place(Control c) { int x = 0, y = 0; for (; c != null && !(c is Form); c = c.Parent) { x += c.Left; y += c.Top; } return new Point(x, y); }
+    public static void Behind(Control c, Graphics g, Rectangle clip) { Draw(g, Place(c), clip); }
+    // For controls with rounded corners: whatever they sit on shows through at the edges.
+    public static void Under(Graphics g, Control c) { if (c.Parent is Backdrop) Behind(c, g, c.ClientRectangle); else g.Clear(c.Parent.BackColor); }
+
+    // Redraws only the spot around the mouse, not the whole window.
+    public static void Touch(Control parent, Point at)
+    {
+        parent.Invalidate(new Rectangle(at.X - Reach, at.Y - Reach, Reach * 2, Reach * 2));
+        foreach (Control c in parent.Controls)
+            if (c.Visible && (c is Backdrop || c is Label && c.BackColor == Color.Transparent)) Touch(c, new Point(at.X - c.Left, at.Y - c.Top));
+    }
+}
+class Backdrop : Panel
+{
+    public Backdrop() { DoubleBuffered = true; }
+    protected override void OnPaintBackground(PaintEventArgs e) { Grid.Behind(this, e.Graphics, e.ClipRectangle); }
+    protected override void OnScroll(ScrollEventArgs e) { base.OnScroll(e); Invalidate(true); }
+    protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); Invalidate(true); }
+}
 class Canvas : Panel { public Canvas() { DoubleBuffered = true; } }
-class FlatButton : Button
+// A button showing a colour (with its code) or a two-colour preset.
+class StyleButton : Button
 {
-    bool hover;
+    public Func<int> First, Second; bool hover;
     protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
     protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.Clear(hover && Enabled ? ControlPaint.Light(BackColor, 0.2f) : BackColor);
-        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : Ui.Quiet, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        if (Focused && ShowFocusCues) Ui.Focus(e.Graphics, this);
+        var g = e.Graphics; Grid.Under(g, this);
+        Ui.Round(g, new Rectangle(0, 0, Width - 1, Height - 1), 7, Color.FromArgb(48, 48, 52));
+        Ui.Round(g, new Rectangle(1, 1, Width - 3, Height - 3), 6, hover ? Color.FromArgb(36, 36, 39) : Color.FromArgb(27, 27, 29));
+        int y = Height / 2, x;
+        if (Second != null)
+        {
+            using (var b = new SolidBrush(Ui.Rgb(Second()))) g.FillEllipse(b, 17, y - 5, 10, 10);
+            using (var b = new SolidBrush(Ui.Rgb(First()))) g.FillEllipse(b, 9, y - 5, 10, 10);
+            x = 31;
+        }
+        else
+        {
+            Ui.Round(g, new Rectangle(8, y - 9, 20, 18), 5, Color.FromArgb(70, 70, 76));
+            Ui.Round(g, new Rectangle(9, y - 8, 18, 16), 4, Ui.Rgb(First()));
+            x = 36;
+            using (var f = new Font("Segoe UI", 8)) TextRenderer.DrawText(g, "#" + First().ToString("X6"), f, new Rectangle(0, 0, Width - 8, Height), Color.Gray, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        }
+        using (var f = new Font("Segoe UI Semibold", 8.5f)) TextRenderer.DrawText(g, Text, f, new Rectangle(x, 0, Width - x, Height), Color.Gainsboro, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3));
     }
 }
-// The open tab has the colour of the page under it.
-class Tab : Button
+class Chip : Control
 {
-    public bool Selected; bool hover;
-    public Tab() { Font = Ui.Head(11.5f); Height = 46; }
-    public void Fit() { Width = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix).Width + 26; }
+    public Color Fill = Color.FromArgb(36, 36, 39);
+    public Chip(string text, int width, int height) { DoubleBuffered = true; Size = new Size(width, height); ForeColor = Color.Silver; Font = new Font("Segoe UI Semibold", 8.5f); Text = text; }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Grid.Under(e.Graphics, this);
+        Ui.Round(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), 6, Color.FromArgb(52, 52, 56));
+        Ui.Round(e.Graphics, new Rectangle(1, 1, Width - 3, Height - 3), 5, Fill);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+}
+// The profile in use, and a way to change it.
+class ProfileButton : Button
+{
+    public bool Open; bool hover;
     protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
     protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.Clear(Selected ? Ui.Ground : Ui.Deep);
-        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Selected || hover ? Ui.Ink : Ui.Quiet, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        if (Focused && ShowFocusCues) Ui.Focus(e.Graphics, this);
+        var g = e.Graphics; Grid.Under(g, this);
+        if (hover || Open) Ui.Round(g, new Rectangle(0, 0, Width - 1, Height - 1), 7, Color.FromArgb(30, 30, 32));
+        using (var f = new Font("Segoe UI Semibold", 11)) TextRenderer.DrawText(g, Text, f, new Rectangle(12, 0, Width - 68, Height), Color.White, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        using (var f = new Font("Segoe UI", 9)) TextRenderer.DrawText(g, "Switch", f, new Rectangle(0, 0, Width - 10, Height), hover || Open ? Ui.Accent : Color.Gray, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3));
     }
 }
-// A colour to pick, with its code.
-class Swatch : Button
+class DarkMenu : ToolStripProfessionalRenderer
 {
-    public Func<int> Value;
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) { e.Graphics.Clear(Color.FromArgb(30, 30, 32)); }
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { using (var p = new Pen(Color.FromArgb(58, 58, 62))) e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1); }
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) { using (var p = new Pen(Color.FromArgb(58, 58, 62))) e.Graphics.DrawLine(p, 10, e.Item.Height / 2, e.Item.Width - 10, e.Item.Height / 2); }
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) { if (e.Item.Selected) using (var b = new SolidBrush(Ui.Tint)) e.Graphics.FillRectangle(b, 3, 1, e.Item.Width - 6, e.Item.Height - 2); }
+}
+class SidePanel : Panel
+{
+    public SidePanel() { DoubleBuffered = true; }
+    protected override void OnPaintBackground(PaintEventArgs e) { Rail.Draw(e.Graphics, 0, 0); }
+}
+// The two highlights behind the sidebar rows: one on the open page, one that travels with the mouse.
+// Rows and panel each paint their own part, so a highlight can slide across both.
+static class Rail
+{
+    public static float Top, Bottom, HoverY, Hover;
+    public static void Draw(Graphics g, int x, int y)
     {
-        e.Graphics.Clear(Ui.Deep);
-        Ui.Fill(e.Graphics, Ui.Rgb(Value()), 0, 0, Height, Height);
-        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(Height + 8, 0, Width, Height), Ui.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        TextRenderer.DrawText(e.Graphics, Value().ToString("X6"), Font, new Rectangle(0, 0, Width - 8, Height), Ui.Quiet, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-        if (Focused && ShowFocusCues) Ui.Focus(e.Graphics, this);
+        g.Clear(Ui.Side);
+        if (Hover > 0.02f) Ui.Round(g, new Rectangle(10 - x, (int)Math.Round(HoverY) - y, 179, 31), 7, Ui.Mix(Ui.Side, Card.Edge, 0.6 * Hover));
+        if (Bottom > Top) Ui.Round(g, new Rectangle(10 - x, (int)Math.Round(Top) - y, 179, (int)Math.Round(Bottom - Top) - 1), 7, Ui.Mix(Card.Edge, Ui.Accent, 0.16));
     }
 }
-class Tick : CheckBox
+class NavItem : Button
 {
-    public Tick() { AutoSize = false; }
+    public string Badge = ""; public bool Selected;
+    public float Near, Flash;  // how close the mouse is, and how much of the last event still shows
+    public int Level;          // pixels of the row that are filled
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.Clear(BackColor);
-        Ui.Fill(e.Graphics, Checked ? Ui.Amber : Ui.Deep, 2, 5, 20, 20);
-        if (Checked) Ui.Fill(e.Graphics, Ui.Deep, 8, 11, 8, 8);
-        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(32, 0, Width - 32, Height), Ui.Ink, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        if (Focused && ShowFocusCues) Ui.Focus(e.Graphics, this);
+        var g = e.Graphics; Rail.Draw(g, Left, Top);
+        if (Level > 0) Ui.Round(g, new Rectangle(0, 0, Math.Max(14, Math.Min(Level, Width - 1)), Height - 1), 7, Color.FromArgb(50, Ui.Accent));
+        if (Flash > 0.02f) Ui.Round(g, new Rectangle(0, 0, Width - 1, Height - 1), 7, Color.FromArgb((int)(110 * Math.Min(1, Flash)), Ui.Accent));
+        var left = TextFormatFlags.Left | TextFormatFlags.VerticalCenter;
+        using (var f = new Font("Segoe UI", 9.5f)) TextRenderer.DrawText(g, Text, f, new Rectangle(12 + (int)Math.Round(7 * Near), 0, 126, Height), Selected ? Color.White : Ui.Mix(Color.FromArgb(172, 172, 176), Color.White, Near), left);
+        if (Badge != "")
+            using (var f = new Font("Segoe UI", 8))
+            {
+                var r = new Rectangle(Width - 40, 7, 32, 18); bool on = Badge == "On" || Badge == "Set" || Badge[0] == 'M';
+                Ui.Round(g, r, 5, on ? Ui.Tint : Color.FromArgb(36, 36, 39));
+                TextRenderer.DrawText(g, Badge, f, r, on ? Ui.Mix(Ui.Accent, Color.White, 0.15) : Color.Silver, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3));
+    }
+}
+class RoundButton : Button
+{
+    bool hover, pressed;
+    protected override void OnMouseDown(MouseEventArgs e) { pressed = true; base.OnMouseDown(e); Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { pressed = false; base.OnMouseUp(e); Invalidate(); }
+    protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Grid.Under(e.Graphics, this);
+        Ui.Round(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), 8, pressed ? ControlPaint.Dark(BackColor, 0.02f) : hover ? ControlPaint.Light(BackColor, 0.15f) : BackColor);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, BackColor == Ui.Accent ? Ui.OnAccent : ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -4, -4));
+    }
+}
+class Switch : CheckBox
+{
+    public Switch() { AutoSize = false; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Grid.Under(e.Graphics, this);
+        Ui.Round(e.Graphics, new Rectangle(0, 1, 43, 22), 11, Checked ? Ui.Accent : Color.FromArgb(75, 75, 86));
+        e.Graphics.FillEllipse(Checked && Ui.Light(Ui.Accent) > 200 ? Brushes.Black : Brushes.White, Checked ? 24 : 3, 4, 16, 16);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
     }
 }
 class Slider : Control
 {
-    const int Thumb = 10;
-    public int Min, Max, Value; public Action<int> Changed;
+    public int Min, Max, Value, Pad = 60; public Action<int> Changed;
     public Slider() { DoubleBuffered = true; SetStyle(ControlStyles.Selectable, true); TabStop = true; }
     void Set(int v) { v = Math.Max(Min, Math.Min(Max, v)); if (v == Value) return; Value = v; Changed(v); Invalidate(); }
-    void Drag(MouseEventArgs e) { if (e.Button == MouseButtons.Left) Set(Min + (int)Math.Round((e.X - Thumb / 2) * (double)(Max - Min) / (Width - Thumb))); }
+    void Drag(MouseEventArgs e) { if (e.Button == MouseButtons.Left) Set(Min + (int)Math.Round((e.X - 8) * (double)(Max - Min) / (Width - Pad))); }
     protected override void OnMouseDown(MouseEventArgs e) { Focus(); Drag(e); }
     protected override void OnMouseMove(MouseEventArgs e) { Drag(e); }
     protected override void OnGotFocus(EventArgs e) { Invalidate(); }
@@ -519,23 +692,25 @@ class Slider : Control
     protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Left) Set(Value - 1); if (e.KeyCode == Keys.Right) Set(Value + 1); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        int x = (Width - Thumb) * (Value - Min) / (Max - Min), y = Height / 2;
-        Ui.Fill(e.Graphics, Ui.Deep, 0, y - 3, Width, 6);
-        Ui.Fill(e.Graphics, Ui.Amber, 0, y - 3, x, 6);
-        Ui.Fill(e.Graphics, Focused ? Ui.Amber : Ui.Ink, x, y - 9, Thumb, 18);
+        int w = Width - Pad, x = 8 + w * (Value - Min) / (Max - Min), y = Height / 2;
+        Ui.Round(e.Graphics, new Rectangle(8, y - 2, w, 4), 2, Color.FromArgb(75, 75, 86));
+        if (x > 12) Ui.Round(e.Graphics, new Rectangle(8, y - 2, x - 8, 4), 2, Ui.Accent);
+        e.Graphics.FillEllipse(Brushes.White, x - 7, y - 7, 14, 14);
+        if (Pad == 60) TextRenderer.DrawText(e.Graphics, Value.ToString(), Font, new Rectangle(Width - 44, 0, 44, Height), Focused ? Ui.Accent : Color.White, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
     }
 }
 
-class MainForm : Form
+class MainForm : Form, IMessageFilter
 {
-    static readonly Color Red = Color.FromArgb(255, 70, 100);
+    static Color Back { get { return Grid.Back; } }
+    static readonly Color Panel_ = Color.FromArgb(30, 30, 36), Red = Color.FromArgb(255, 70, 100);
     Settings cfg = Profiles.Open();
     readonly List<Action> refresh = new List<Action>(); // brings every control in line with cfg
     readonly Dictionary<string, Move> moves = new Dictionary<string, Move>();
     readonly SpeechSynthesizer voice = new SpeechSynthesizer();
     readonly List<DateTime> clicks = new List<DateTime>();
     readonly Overlay timers, keys;
-    Label status, seen; Canvas board, keyPreview, timerPreview;
+    Label status, seen;
     Button watchButton;
     CheckBox clickerBox;
     int order;
@@ -547,138 +722,160 @@ class MainForm : Form
 
     public MainForm()
     {
-        Text = "Cooldown Caller"; BackColor = Ui.Ground; ForeColor = Ui.Ink; Font = new Font("Segoe UI", 10);
-        ClientSize = new Size(900, 580); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
+        Ui.SetTheme(cfg.PressedColor);
+        Text = "Cooldown Caller"; BackColor = Back; ForeColor = Color.White; Font = new Font("Segoe UI", 10);
+        ClientSize = new Size(1000, 600); FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
 
         timers = new Overlay { Fade = cfg.Opacity / 100.0, Location = cfg.TimerPos };
         keys = new Overlay { Fade = cfg.Opacity / 100.0, Location = cfg.KeyPos };
 
         LoadNames();
-        using (var b = new Bitmap(32, 32))
-        {
-            using (var g = Graphics.FromImage(b)) { g.Clear(Ui.Amber); using (var f = Ui.Head(17)) TextRenderer.DrawText(g, "C", f, new Rectangle(0, 0, 33, 34), Ui.Deep, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter); }
-            Icon = Icon.FromHandle(b.GetHicon());
-        }
-        top = new Panel { Bounds = new Rectangle(0, 0, 900, 46), BackColor = Ui.Deep }; Controls.Add(top);
-        var bottom = new Panel { Bounds = new Rectangle(0, 522, 900, 58), BackColor = Ui.Deep }; Controls.Add(bottom);
-        status = new Label { Bounds = new Rectangle(32, 8, 590, 42), TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false }; bottom.Controls.Add(status);
-        watchButton = Btn("Start watching (F7)", ToggleWatch, 210, true); Put(bottom, watchButton, 658, 11);
+        side = new SidePanel { Dock = DockStyle.Left, Width = 200, BackColor = Ui.Side };
+        Controls.Add(side);
+        side.Paint += (s, e) => Ui.Round(e.Graphics, new Rectangle(199, -9, 20, side.Height + 18), 1, Ui.Line);
+        var brand = new Card { Bounds = new Rectangle(10, 12, 180, 46) }; side.Controls.Add(brand);
+        Put(brand, Txt("Cooldown Caller", 11, true), 12, 12);
+        MakeIcon();
+        sideState = Txt("", 9, true); Put(side, sideState, 22, 550); Put(side, Txt("Version " + Updater.Current, 8, false), 23, 570);
+        Controls.Add(new Panel { Bounds = new Rectangle(200, 44, 800, 1), BackColor = Ui.Line });
+        crumb = Txt("", 9, true); Put(this, crumb, 224, 15);
+        live = Txt("", 9, true); Put(this, live, 890, 15);
+        status = new Label { BackColor = Color.Transparent, Bounds = new Rectangle(224, 558, 750, 34), ForeColor = Ui.Accent, TextAlign = ContentAlignment.MiddleLeft };
+        Controls.Add(status);
 
-        // The cooldowns themselves fill the first page.
-        var p = Page("Cooldowns");
-        board = new Canvas { Bounds = new Rectangle(0, 0, 500, 386), BackColor = Ui.Deep }; p.Controls.Add(board);
+        var p = Page("Overview", "Start here once your cooldown area is set.", 76);
+        watchButton = Btn("Start watching (F7)", ToggleWatch, 200, true); Put(p, watchButton, 556, 14);
+        Card c;
+        board = new Backdrop { Bounds = new Rectangle(0, 84, 756, 388) }; p.Controls.Add(board);
         board.Paint += (s, e) => PaintBoard(e.Graphics);
-        seen = Note(p, "", 0, 394, 500, 38);
-        Head(p, "Cooldown area", 532, 0);
-        areaText = Note(p, "", 532, 26, 304, 20);
-        preview = new PictureBox { Bounds = new Rectangle(532, 54, 304, 130), BackColor = Ui.Deep, SizeMode = PictureBoxSizeMode.Zoom }; p.Controls.Add(preview);
-        preview.Paint += (s, e) => { if (preview.Image == null) TextRenderer.DrawText(e.Graphics, "Test reading shows the area here", Font, preview.ClientRectangle, Ui.Quiet, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter); };
-        testText = Note(p, "", 532, 190, 304, 58);
-        Put(p, Btn("Find automatically", FindAuto, 304, false), 532, 258);
-        Put(p, Btn("Draw it myself", DrawArea, 148, false), 532, 302); Put(p, Btn("Test reading", TestReading, 148, false), 688, 302);
-        Note(p, "Have a few moves on cooldown first, so the list is on screen. After you click, you get a few seconds to switch to Roblox.", 532, 350, 304, 70);
+        seen = new Label { Bounds = new Rectangle(0, 480, 756, 22), BackColor = Color.Transparent, ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), AutoEllipsis = true, UseMnemonic = false }; p.Controls.Add(seen);
 
-        p = Page("Moves");
-        Head(p, "Your moves", 0, 0);
-        Note(p, "One per line, spelled like in the game. If the app misreads a name, it picks the closest one from this list.", 0, 26, 400, 40);
-        var paper = new Panel { Bounds = new Rectangle(0, 76, 400, 304), BackColor = Ui.Deep }; p.Controls.Add(paper);
-        movesBox = new TextBox { Multiline = true, BorderStyle = BorderStyle.None, BackColor = Ui.Deep, ForeColor = Ui.Ink, Font = new Font("Segoe UI", 12), Bounds = new Rectangle(14, 12, 372, 280), Text = string.Join("\r\n", knownNames), AccessibleName = "Your moves" }; paper.Controls.Add(movesBox);
-        Put(p, Btn("Save moves", () => Try(() =>
+        p = Page("Cooldown area", "Show the app where your cooldowns appear.\nYou only need to do this once per resolution.", 110);
+        Put(p, Btn("Test reading", TestReading, 110, false), 356, 14); Put(p, Btn("Draw it myself", DrawArea, 124, false), 474, 14); Put(p, Btn("Find automatically", FindAuto, 148, true), 608, 14);
+        c = CardAt(p, "Current area", "Only this box is read", 0, 84, 474, 370);
+        setChip = new Chip("Set", 60, 22); Put(c, setChip, 398, 16);
+        var well = new Card { Bounds = new Rectangle(16, 64, 442, 178) }; c.Controls.Add(well);
+        preview = new PictureBox { Bounds = new Rectangle(4, 4, 434, 170), BackColor = Color.FromArgb(14, 14, 15), SizeMode = PictureBoxSizeMode.Zoom }; well.Controls.Add(preview);
+        preview.Paint += (s, e) =>
         {
-            SaveMoves(); LoadNames();
-            lock (moves) moves.Clear();
-            status.Text = "Moves saved for " + Profiles.Active + ".";
-        }), 148, false), 0, 394);
-        Head(p, "Voice", 456, 0);
-        Check(p, "Say when a move is ready", 456, 30, () => cfg.Voice, v => cfg.Voice = v);
-        Slide(p, "Say it early too", 456, 76, 380, 0, 10, v => v == 0 ? "off" : v + " s before", () => cfg.Warn, v => cfg.Warn = v);
-
-        p = Page("Timers");
-        Check(p, "Show timers over the game", 0, 0, () => cfg.Timers, v => cfg.Timers = v);
-        Slide(p, "Size", 0, 50, 380, 60, 250, v => v + "%", () => cfg.Scale, v => cfg.Scale = v);
-        Slide(p, "Corner rounding", 0, 112, 380, 0, 24, v => v + " px", () => cfg.TimerRound, v => cfg.TimerRound = v);
-        Slide(p, "Background", 0, 174, 380, 0, 100, v => v + "%", () => cfg.BackOpacity, v => cfg.BackOpacity = v);
-        Slide(p, "Opacity, for the key display too", 0, 236, 380, 20, 100, v => v + "%", () => cfg.Opacity, v => { cfg.Opacity = v; timers.Fade = keys.Fade = v / 100.0; });
-        Put(p, Btn("Move overlays (F8)", ToggleLock, 180, false), 0, 312);
-        timerPreview = new Canvas { Bounds = new Rectangle(428, 0, 408, 348), BackColor = Scene }; p.Controls.Add(timerPreview);
-        timerPreview.Paint += (s, e) =>
-        {
-            float k = cfg.Scale / 100f, fit = Math.Min(1, 376f / (240 * k));
-            e.Graphics.TranslateTransform((408 - 240 * k * fit) / 2, (348 - 78 * k * fit) / 2); e.Graphics.ScaleTransform(fit, fit);
-            Ui.Round(e.Graphics, new Rectangle(0, 0, (int)(240 * k) - 1, (int)(78 * k) - 1), (int)(Math.Min(cfg.TimerRound, 38) * k), Color.FromArgb(cfg.BackOpacity * 255 / 100, cfg.StyleTimers ? Ui.Rgb(cfg.KeyColor) : Color.FromArgb(18, 18, 22)));
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            PaintTimers(e.Graphics, Sample());
+            if (preview.Image != null) return;
+            TextRenderer.DrawText(e.Graphics, "Run a test to see what the app sees", Font, preview.ClientRectangle, Color.Gray, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         };
-        Note(p, "Example. Colors are set under Key display.", 428, 356, 408, 20);
+        testText = new Label { Bounds = new Rectangle(16, 248, 442, 42), ForeColor = Color.Silver, Font = new Font("Segoe UI", 9), AutoEllipsis = true }; c.Controls.Add(testText);
+        areaSize = Tile(c, "Size", 16); areaPos = Tile(c, "Position", 168); Tile(c, "Reads", 320).Text = "2x a second";
+        c = CardAt(p, "How it works", "", 490, 84, 266, 370);
+        string[] steps = { "Click Find automatically", "You get 5 seconds to switch to Roblox. Use a move so its cooldown is on screen.", "Check the box", "If it missed the list or the box is too small, use Draw it myself.", "Test, then play", "Test reading shows if the names come out right. Then press F7." };
+        for (int i = 0; i < 3; i++)
+        {
+            Put(c, new Chip((i + 1).ToString(), 26, 24), 16, 54 + i * 100); Put(c, Txt(steps[i * 2], 10, true), 52, 54 + i * 100);
+            c.Controls.Add(new Label { Text = steps[i * 2 + 1], ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), Bounds = new Rectangle(52, 78 + i * 100, 204, 70) });
+        }
+        Put(p, Txt("Reads only this box. Never touches game memory.", 9, false), 0, 470);
 
-        p = Page("Key display");
-        keyPreview = new Canvas { Bounds = new Rectangle(0, 0, 380, 220), BackColor = Scene }; p.Controls.Add(keyPreview);
+        p = Page("Voice", "Hear when your moves are ready.", 144);
+        c = CardAt(p, "Callouts", "", 0, 84, 756, 150);
+        Switch_(c, "Say moves out loud", 52, () => cfg.Voice, v => cfg.Voice = v);
+        Slide(c, "Early warning (seconds, 0 = off)", 98, 0, 10, () => cfg.Warn, v => cfg.Warn = v);
+
+        p = Page("Moves", "Misread names are matched to this list, so spell them like in the game.", 178);
+        c = CardAt(p, "Your moves", "", 0, 84, 756, 396);
+        var field = new Card { Bounds = new Rectangle(16, 46, 610, 36) }; c.Controls.Add(field);
+        moveBox = new TextBox { BorderStyle = BorderStyle.None, BackColor = Card.Fill, ForeColor = Color.White, Bounds = new Rectangle(12, 9, 586, 20), MaxLength = 40, AccessibleName = "New move" }; field.Controls.Add(moveBox);
+        moveBox.HandleCreated += (s, e) => Native.SendMessage(moveBox.Handle, 0x1501, (IntPtr)1, "Add a move, like Water Dragon"); // hint while empty
+        moveBox.KeyDown += (s, e) => { if (e.KeyCode == System.Windows.Forms.Keys.Enter) { e.SuppressKeyPress = true; AddMove(); } };
+        Put(c, Btn("Add move", AddMove, 106, true), 634, 46);
+        moveList = new Panel { Bounds = new Rectangle(16, 94, 734, 290), AutoScroll = true }; c.Controls.Add(moveList);
+        moveList.HandleCreated += (s, e) => Native.SetWindowTheme(moveList.Handle, "DarkMode_Explorer", null); // dark scroll bar
+        ListMoves();
+
+        p = Page("Auto clicker", "Hold M1 and it keeps clicking. Let go and it stops.\nQuick taps stay normal clicks. Check your game's rules first.", 236);
+        clickerBox = Switch_(p, null, 34, () => clickerOn, v => { clickerOn = v; toggled = toggledRight = false; });
+        Put(p, new Chip("F6 turns it on / off", 140, 30), 556, 19);
+        c = CardAt(p, "Speed", "", 0, 84, 474, 396);
+        var big = Txt(cfg.Cps.ToString(), 26, true); Put(c, big, 10, 34); Put(c, Txt("clicks per second", 9, false), 80, 58);
+        c.Controls.Add(Follow(() => cfg.Cps, v => big.Text = v.ToString(), new Slider { Pad = 16, Min = 1, Max = 30, Changed = v => { cfg.Cps = v; big.Text = v.ToString(); }, Bounds = new Rectangle(8, 84, 458, 28), AccessibleName = "Clicks per second" }));
+        Put(c, Txt("1", 8, false), 14, 110); Put(c, Txt("15", 8, false), 224, 110); Put(c, Txt("30", 8, false), 440, 110);
+        Put(c, Txt("Wind-up", 10, true), 16, 134);
+        Segments(c, 160, new[] { "Fast", "Medium", "Slow" }, () => cfg.Wind, v => cfg.Wind = v);
+        Put(c, Txt("Mode", 10, true), 16, 212);
+        Segments(c, 238, new[] { "Hold", "Toggle" }, () => cfg.Toggle ? 1 : 0, v => { cfg.Toggle = v == 1; toggled = toggledRight = false; });
+        Switch_(c, "Also auto-click M2", 290, () => cfg.RightToo, v => { cfg.RightToo = v; toggledRight = false; });
+        Put(c, Txt("The right mouse button works the same way.", 9, false), 16, 311);
+        Switch_(c, "Only in Roblox", 342, () => cfg.RobloxOnly, v => cfg.RobloxOnly = v);
+        Put(c, Txt("Never clicks in Discord, your browser or anywhere else.", 9, false), 16, 363);
+        c = CardAt(p, "Live", "Clicks in the last second", 490, 84, 266, 396);
+        liveCps = Txt("0", 26, true); Put(c, liveCps, 10, 60);
+        bars = new Canvas { Bounds = new Rectangle(16, 130, 238, 34) }; c.Controls.Add(bars);
+        bars.Paint += (s, e) => { int n; lock (clicks) n = clicks.Count; for (int i = 0; i < 30; i++) Ui.Round(e.Graphics, i < n ? new Rectangle(i * 8, 2, 5, 30) : new Rectangle(i * 8, 26, 5, 6), 2, i < n ? Ui.Accent : Card.Edge); };
+        m1Chip = new Chip("", 104, 26); Put(c, m1Chip, 16, 182); m2Chip = new Chip("", 104, 26); Put(c, m2Chip, 128, 182);
+
+        p = Page("Key display", "Shows your clicks on screen, nice for recording.", 270);
+        Put(p, Btn("Move / lock (F8)", ToggleLock, 160, false), 596, 14);
+        c = CardAt(p, "Preview", "Click to see the pressed look", 0, 84, 306, 412);
+        keyPreview = new Canvas { Bounds = new Rectangle(16, 64, 274, 220) }; c.Controls.Add(keyPreview);
         keyPreview.Paint += (s, e) =>
         {
-            var size = KeysSize(); float fit = Math.Min(1, Math.Min(350f / size.Width, 196f / size.Height));
-            e.Graphics.TranslateTransform((380 - size.Width * fit) / 2, (220 - size.Height * fit) / 2);
+            Ui.Round(e.Graphics, new Rectangle(0, 0, 273, 219), 8, Color.FromArgb(62, 92, 112)); // sky-like, so dark keys stay visible
+            var size = KeysSize(); float fit = Math.Min(1, Math.Min(254f / size.Width, 200f / size.Height));
+            e.Graphics.TranslateTransform((274 - size.Width * fit) / 2, (220 - size.Height * fit) / 2);
             e.Graphics.ScaleTransform(fit, fit);
             e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             PaintKeys(e.Graphics);
         };
-        Note(p, "Click anywhere to see the pressed colors.", 0, 228, 380, 20);
-        Check(p, "Show clicks over the game", 0, 260, () => cfg.Keys, v => cfg.Keys = v);
-        Check(p, "Use these colors for the timers", 0, 298, () => cfg.StyleTimers, v => { cfg.StyleTimers = v; Redraw(); });
-        Put(p, Btn("Move overlays (F8)", ToggleLock, 180, false), 0, 350);
+        Switch_(c, "Show on screen", 308, () => cfg.Keys, v => cfg.Keys = v);
+        Switch_(c, "Use colors on timers too", 350, () => cfg.StyleTimers, v => cfg.StyleTimers = v);
+
+        var style = CardAt(p, "Style", "", 322, 84, 434, 412);
+        Put(style, Txt("Presets", 9, false), 16, 36);
         string[] looks = { "Crimson", "Mono", "Ice", "Lime", "Violet", "Gold" };
         int[][] tones = { // key, pressed, text, pressed text, border
             new[] { 0x0C0C10, 0xFF2D55, 0xFF2D55, 0xFFFFFF, 0x5A1426 }, new[] { 0x101012, 0xF2F2F2, 0xF2F2F2, 0x101012, 0x4A4A50 },
             new[] { 0x08141C, 0x38B6FF, 0x38B6FF, 0x04121C, 0x164A68 }, new[] { 0x0C140A, 0x7CE04A, 0x7CE04A, 0x0A1406, 0x2E5A1C },
             new[] { 0x100C18, 0xA594F9, 0xC4A1FF, 0x120C20, 0x4A3A80 }, new[] { 0x141006, 0xFFC83D, 0xFFC83D, 0x1A1304, 0x66500F } };
-        var keyPage = p;
         for (int i = 0; i < looks.Length; i++)
         {
             var t = tones[i];
-            var b = Btn(looks[i], () => { cfg.KeyColor = t[0]; cfg.PressedColor = t[1]; cfg.TextColor = t[2]; cfg.PressedText = t[3]; cfg.BorderColor = t[4]; keyPage.Invalidate(true); }, 132, false);
-            b.BackColor = Ui.Rgb(t[0]); b.ForeColor = Ui.Rgb(t[2]); // each button wears its own look
-            Put(p, b, 428 + i % 3 * 138, i / 3 * 42);
+            var b = new StyleButton { Text = looks[i], First = () => t[1], Second = () => t[4], Size = new Size(94, 28) };
+            b.Click += (s, e) => { cfg.KeyColor = t[0]; cfg.PressedColor = t[1]; cfg.TextColor = t[2]; cfg.PressedText = t[3]; cfg.BorderColor = t[4]; style.Invalidate(true); keyPreview.Invalidate(); };
+            Put(style, b, 16 + i % 4 * 102, 56 + i / 4 * 34);
         }
-        Pick(p, "Key", 0, () => cfg.KeyColor, v => cfg.KeyColor = v); Pick(p, "Pressed key", 1, () => cfg.PressedColor, v => cfg.PressedColor = v);
-        Pick(p, "Text", 2, () => cfg.TextColor, v => cfg.TextColor = v); Pick(p, "Pressed text", 3, () => cfg.PressedText, v => cfg.PressedText = v);
-        Pick(p, "Border", 4, () => cfg.BorderColor, v => cfg.BorderColor = v);
-        Slide(p, "Key size", 428, 232, 408, 30, 140, v => v + " px", () => cfg.KeySize, v => cfg.KeySize = v);
-        Slide(p, "Corner rounding", 428, 294, 408, 0, 40, v => v + " px", () => cfg.KeyRound, v => cfg.KeyRound = v);
-        Slide(p, "Gap between keys", 428, 356, 408, 0, 30, v => v + " px", () => cfg.KeySpacing, v => cfg.KeySpacing = v);
+        Put(style, Txt("Colors", 9, false), 16, 123);
+        Swatch(style, "Key", 0, () => cfg.KeyColor, v => cfg.KeyColor = v); Swatch(style, "Pressed", 1, () => cfg.PressedColor, v => cfg.PressedColor = v);
+        Swatch(style, "Text", 2, () => cfg.TextColor, v => cfg.TextColor = v); Swatch(style, "Pressed text", 3, () => cfg.PressedText, v => cfg.PressedText = v);
+        Swatch(style, "Border", 4, () => cfg.BorderColor, v => cfg.BorderColor = v);
+        Pixels(style, "Size", 262, 30, 140, () => cfg.KeySize, v => cfg.KeySize = v);
+        Pixels(style, "Roundness", 310, 0, 40, () => cfg.KeyRound, v => cfg.KeyRound = v);
+        Pixels(style, "Spacing", 358, 0, 30, () => cfg.KeySpacing, v => cfg.KeySpacing = v);
 
-        p = Page("Auto clicker");
-        clickerBox = Check(p, "Auto clicker on (F6)", 0, 0, () => clickerOn, v => { clickerOn = v; toggled = toggledRight = false; });
-        Slide(p, "Clicks per second", 0, 50, 380, 1, 30, v => v.ToString(), () => cfg.Cps, v => cfg.Cps = v);
-        Put(p, Txt("Reach full speed", 10, true), -3, 118);
-        Choice(p, 0, 144, 380, new[] { "At once", "In half a second", "Slowly" }, () => cfg.Wind, v => cfg.Wind = v);
-        Put(p, Txt("Click while", 10, true), -3, 196);
-        Choice(p, 0, 222, 380, new[] { "I hold the button", "Switched on by a click" }, () => cfg.Toggle ? 1 : 0, v => { cfg.Toggle = v == 1; toggled = toggledRight = false; });
-        Check(p, "Work on the right button too", 0, 278, () => cfg.RightToo, v => { cfg.RightToo = v; toggledRight = false; });
-        Check(p, "Only click inside Roblox", 0, 316, () => cfg.RobloxOnly, v => cfg.RobloxOnly = v);
-        liveCps = Head(p, "", 456, 0);
-        Note(p, "Quick taps stay normal clicks. It only starts once you hold the button a moment.", 456, 34, 380, 44);
-        Note(p, "Some games ban auto clickers. Check the rules of yours before you switch this on.", 456, 84, 380, 44);
+        p = Page("Timer overlay", "Your cooldowns, wherever you want them.", 304);
+        Put(p, Btn("Move / lock (F8)", ToggleLock, 160, false), 596, 14);
+        c = CardAt(p, "Appearance", "", 0, 84, 756, 296);
+        Switch_(c, "Show on screen", 56, () => cfg.Timers, v => cfg.Timers = v);
+        Slide(c, "Background opacity %", 102, 0, 100, () => cfg.BackOpacity, v => cfg.BackOpacity = v);
+        Slide(c, "Overall opacity %", 148, 20, 100, () => cfg.Opacity, v => { cfg.Opacity = v; timers.Fade = keys.Fade = v / 100.0; });
+        Slide(c, "Size %", 194, 60, 250, () => cfg.Scale, v => cfg.Scale = v);
+        Slide(c, "Roundness", 240, 0, 24, () => cfg.TimerRound, v => cfg.TimerRound = v);
 
-        Page("Profiles");
-        p = pages[ProfilePage];
-        Put(p, Btn("New profile", () => { var n = AskName("New profile", ""); if (n != null) Try(() => NewProfile(n)); }, 148, false), 0, 0);
-        Note(p, "Each profile has its own moves, area, looks and settings. A new one starts as a copy of the one in use. Shift+F7 switches to the next.", 172, -1, 560, 42);
-        profileList = new Panel { Bounds = new Rectangle(0, 60, 836, 372), AutoScroll = true }; p.Controls.Add(profileList);
+        p = Page("Profiles", "One for each character or game, with its own moves, area, style and settings.", 338);
+        Put(p, new Chip("Shift+F7  next profile", 160, 30), 432, 17);
+        Put(p, Btn("New profile", () => { var n = AskName("New profile", ""); if (n != null) Try(() => NewProfile(n)); }, 148, true), 608, 14);
+        profileList = new Backdrop { Bounds = new Rectangle(0, 84, 760, 410), AutoScroll = true }; p.Controls.Add(profileList);
+        profileButton = new ProfileButton { Bounds = new Rectangle(10, 504, 180, 38) };
+        profileButton.Click += (s, e) => ProfileMenu();
+        side.Controls.Add(profileButton);
 
-        p = Page("Help");
-        Head(p, "Keys", 0, 0);
-        string[] hints = { "Right Shift", "Open or hide this window", "F6", "Auto clicker on or off", "F7", "Start or stop watching", "F8", "Move the overlays, then lock them again", "Shift+F7", "Next profile" };
-        for (int i = 0; i < hints.Length; i += 2) { Put(p, Txt(hints[i], 10, true), -3, 34 + i * 15); Put(p, Txt(hints[i + 1], 10, false), 96, 34 + i * 15); }
-        Head(p, "Version " + Updater.Current, 456, 0);
-        updateText = Note(p, "Updating keeps your profiles and settings.", 456, 30, 380, 44);
-        updateButton = Btn("Check for updates", UpdateClick, 190, false); Put(p, updateButton, 456, 82);
-        Head(p, "Privacy", 456, 152);
-        Note(p, "The app looks at your screen, never at the game's memory. It collects nothing about you and only goes online to check GitHub for a new version.", 456, 184, 380, 70);
-
-        LayoutTabs();
+        p = Page("Settings", "Hotkeys and updates.", 372);
+        c = CardAt(p, "Hotkeys", "", 0, 84, 370, 240);
+        string[] hints = { "Right Shift", "Open or hide this window", "F6", "Auto clicker on or off", "F7", "Start or stop watching", "F8", "Move or lock the overlays", "Shift+F7", "Next profile" };
+        for (int i = 0; i < 5; i++) { Put(c, new Chip(hints[i * 2], 84, 26), 16, 50 + i * 36); Put(c, Txt(hints[i * 2 + 1], 10, false), 112, 53 + i * 36); }
+        c = CardAt(p, "Updates", "You have version " + Updater.Current, 386, 84, 370, 240);
+        updateText = new Label { Text = "Your profiles and settings are kept when you update.", ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), Bounds = new Rectangle(14, 64, 340, 40) }; c.Controls.Add(updateText);
+        updateButton = Btn("Check for updates", UpdateClick, 190, false); Put(c, updateButton, 16, 112);
+        c.Controls.Add(new Label { Text = "The app collects nothing about you. It only goes online to check GitHub for a new version.", ForeColor = Color.Gray, Font = new Font("Segoe UI", 9), Bounds = new Rectangle(14, 178, 340, 44) });
         ListProfiles();
         ShowPage(0);
 
-        status.Text = cfg.Area.IsEmpty ? "Set your cooldown area first." : "Ready. Press F7 to start watching.";
+        status.Text = cfg.Area.IsEmpty ? "First: draw a box around your cooldown list." : "Area saved. Press Start watching.";
 
         hook = OnMouse;
         // The mouse hook gets its own high-priority thread, so a busy window can never delay the mouse.
@@ -694,6 +891,8 @@ class MainForm : Form
         var tick = new System.Windows.Forms.Timer { Interval = 50 };
         tick.Tick += (s, e) => Tick();
         tick.Start();
+        DoubleBuffered = true;
+        Shown += (s, e) => Application.AddMessageFilter(this);
         Shown += (s, e) => { new Thread(Updater.CleanUp) { IsBackground = true }.Start(); CheckUpdate(false); };
         var save = new System.Windows.Forms.Timer { Interval = 1000 };
         save.Tick += (s, e) => SaveSettings(); // only touches the disk when something changed
@@ -703,82 +902,49 @@ class MainForm : Form
     }
 
     readonly List<Panel> pages = new List<Panel>();
-    const int ProfilePage = 5, HelpPage = 6;
-    static readonly Color Scene = Ui.Rgb(0x6F8F9E); // stands in for the game behind the overlay examples
-    readonly List<Tab> tabs = new List<Tab>();
-    Panel top; PictureBox preview; Label testText, areaText, liveCps;
-    string boardStamp;
+    readonly List<NavItem> tabs = new List<NavItem>();
+    Panel side, bars; PictureBox preview;
+    Label sideState, crumb, live, testText, areaSize, areaPos, liveCps; Chip setChip, m1Chip, m2Chip;
     volatile bool testing;
 
-    static Label Txt(string text, float size, bool bright) { return new Label { Text = text, AutoSize = true, ForeColor = bright ? Ui.Ink : Ui.Quiet, Font = new Font("Segoe UI", size), UseMnemonic = false }; }
-    static void Put(Control parent, Control c, int x, int y) { c.Location = new Point(x, y); parent.Controls.Add(c); }
-    static Label Head(Control parent, string text, int x, int y) { var l = Txt(text, 10, true); l.Font = Ui.Head(15); Put(parent, l, x - 4, y); return l; }
-    static Label Note(Control parent, string text, int x, int y, int w, int h)
+    static Label Txt(string text, float size, bool bright) { return new Label { Text = text, AutoSize = true, ForeColor = bright ? Color.White : Color.Gray, Font = new Font(bright && size > 9 ? "Segoe UI Semibold" : "Segoe UI", size) }; }
+    static void Put(Control parent, Control c, int x, int y)
     {
-        var l = new Label { Text = text, ForeColor = Ui.Quiet, Font = new Font("Segoe UI", 9.5f), Bounds = new Rectangle(x - 3, y, w + 6, h), UseMnemonic = false, AutoEllipsis = true };
-        parent.Controls.Add(l);
-        return l;
+        c.Location = new Point(x, y);
+        if (c is Label && (parent is Backdrop || parent is Form)) c.BackColor = Color.Transparent; // lets the grid through
+        parent.Controls.Add(c);
     }
-    Panel Page(string title)
+    Panel Page(string title, string sub, int navY)
     {
         int n = pages.Count;
-        var page = new Panel { Bounds = new Rectangle(32, 72, 836, 440) };
+        var page = new Backdrop { Bounds = new Rectangle(224, 48, 760, 506), BackColor = Grid.Back };
+        Put(page, Txt(title, 16, true), -4, 8); Put(page, Txt(sub, 9, false), -1, 42);
         Controls.Add(page); pages.Add(page);
-        var tab = new Tab { Text = title };
+        var tab = new NavItem { Text = title, Bounds = new Rectangle(10, navY, 180, 32) };
         tab.Click += (s, e) => ShowPage(n);
-        top.Controls.Add(tab); tabs.Add(tab);
+        side.Controls.Add(tab); tabs.Add(tab);
         return page;
     }
-    void LayoutTabs()
+    static Card CardAt(Control page, string title, string sub, int x, int y, int w, int h)
     {
-        int x = 19;
-        foreach (var t in tabs) { t.Fit(); t.Location = new Point(x, 0); x += t.Width; t.Invalidate(); }
+        var c = new Card { Bounds = new Rectangle(x, y, w, h) };
+        Put(c, Txt(title, 10, true), 16, 14); if (sub != "") Put(c, Txt(sub, 9, false), 17, 36);
+        page.Controls.Add(c);
+        return c;
     }
     public void ShowPage(int n)
     {
         for (int i = 0; i < pages.Count; i++) { pages[i].Visible = i == n; tabs[i].Selected = i == n; tabs[i].Invalidate(); }
+        crumb.Text = "Cooldown Caller  /  " + tabs[n].Text;
+        page = n; if (Rail.Bottom == 0) { Rail.Top = tabs[n].Top; Rail.Bottom = tabs[n].Bottom; }
+        WakeSide();
     }
-    static FlatButton Btn(string text, Action act, int width, bool main)
+    static RoundButton Btn(string text, Action act, int width, bool main)
     {
-        var b = new FlatButton { Text = text, Size = new Size(width, 36), BackColor = main ? Ui.Amber : Ui.Raised, ForeColor = main ? Ui.Deep : Ui.Ink };
+        var b = new RoundButton { Text = text, Size = new Size(width, 36), BackColor = main ? Ui.Accent : Card.Edge, ForeColor = main ? Color.Black : Color.White };
         b.Click += (s, e) => act();
         return b;
     }
-    void Redraw() { if (keyPreview != null) keyPreview.Invalidate(); if (timerPreview != null) timerPreview.Invalidate(); }
-    // Every cooldown is a bar that empties as the move comes back.
-    void PaintBoard(Graphics g)
-    {
-        var list = Running();
-        using (var f = Ui.Head(17))
-        {
-            for (int i = 0; i < list.Count && i < 6; i++)
-            {
-                var m = list[i]; double left = Math.Max(0, (m.End - DateTime.UtcNow).TotalSeconds);
-                int y = 12 + i * 61;
-                Ui.Fill(g, Ui.Ground, 12, y, 476, 55);
-                Ui.Fill(g, Ui.Raised, 12, y, (int)(476 * Math.Min(1, left / m.Total)), 55);
-                var color = left <= cfg.Warn ? Ui.Amber : Ui.Ink;
-                TextRenderer.DrawText(g, m.Name, f, new Rectangle(24, y, 350, 55), color, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, left.ToString("0.0"), f, new Rectangle(376, y, 100, 55), color, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-            }
-            if (list.Count == 0) TextRenderer.DrawText(g, cfg.Area.IsEmpty ? "Set your cooldown area to begin" : watching ? "No moves on cooldown" : "Press F7, then use a move", f, board.ClientRectangle, Ui.Quiet, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        }
-    }
-    // Confirmed cooldowns, in the order they first showed up.
-    List<Move> Running()
-    {
-        List<Move> list;
-        lock (moves) list = new List<Move>(moves.Values);
-        list.RemoveAll(m => m.Seen < 2);
-        list.Sort((a, b) => a.Order.CompareTo(b.Order));
-        return list;
-    }
-    static List<Move> Sample()
-    {
-        var now = DateTime.UtcNow;
-        return new List<Move> { new Move { Name = "Water Dragon", Total = 9, End = now.AddSeconds(6.4) }, new Move { Name = "Fireball", Total = 5, End = now.AddSeconds(1.5) } };
-    }
-    public void ShowSample() { lock (moves) foreach (var m in Sample()) { m.Seen = 2; m.Order = moves.Count; moves[Key(m.Name)] = m; } }
     // Keeps a slider in step with its setting. shown is told the value whenever it is set from the outside.
     Slider Follow(Func<int> get, Action<int> shown, Slider slider)
     {
@@ -786,39 +952,55 @@ class MainForm : Form
         refresh.Add(set); set();
         return slider;
     }
-    CheckBox Check(Control parent, string text, int x, int y, Func<bool> get, Action<bool> set)
+    CheckBox Switch_(Control parent, string text, int y, Func<bool> get, Action<bool> set)
     {
-        var c = new Tick { Text = text, Checked = get(), Bounds = new Rectangle(x - 2, y, 380, 30) };
+        if (text != null) Put(parent, Txt(text, 10, true), 16, y);
+        var c = new Switch { Checked = get(), Size = new Size(44, 24), AccessibleName = text ?? "Auto clicker" };
         c.CheckedChanged += (s, e) => set(c.Checked);
         refresh.Add(() => c.Checked = get());
-        parent.Controls.Add(c);
+        Put(parent, c, parent.Width - (text == null ? 48 : 62), text == null ? 22 : y - 1);
         return c;
     }
-    void Slide(Control parent, string text, int x, int y, int w, int min, int max, Func<int, string> show, Func<int> get, Action<int> set)
+    void Slide(Control parent, string text, int y, int min, int max, Func<int> get, Action<int> set)
     {
-        Put(parent, Txt(text, 10, true), x - 3, y);
-        var value = new Label { TextAlign = ContentAlignment.TopRight, Bounds = new Rectangle(x + w - 137, y, 140, 22) }; parent.Controls.Add(value); value.BringToFront();
-        parent.Controls.Add(Follow(get, v => value.Text = show(v), new Slider { Min = min, Max = max, Bounds = new Rectangle(x, y + 24, w, 24), AccessibleName = text, Changed = v => { set(v); value.Text = show(v); Redraw(); } }));
+        Put(parent, Txt(text, 10, true), 16, y);
+        parent.Controls.Add(Follow(get, null, new Slider { Min = min, Max = max, Changed = set, Bounds = new Rectangle(parent.Width - 378, y - 5, 360, 30), AccessibleName = text }));
     }
-    void Pick(Control parent, string name, int slot, Func<int> get, Action<int> set)
+    Canvas keyPreview; bool previewDown, previewRight;
+    void Swatch(Control parent, string name, int slot, Func<int> get, Action<int> set)
     {
-        var b = new Swatch { Text = name, Value = get, Size = new Size(201, 34) };
+        var b = new StyleButton { Text = name, First = get, Size = new Size(198, 32) };
         b.Click += (s, e) =>
         {
             using (var d = new ColorDialog { FullOpen = true, Color = Ui.Rgb(get()) })
-                if (d.ShowDialog(this) == DialogResult.OK) { set(d.Color.ToArgb() & 0xFFFFFF); b.Invalidate(); Redraw(); }
+                if (d.ShowDialog(this) == DialogResult.OK) { set(d.Color.ToArgb() & 0xFFFFFF); b.Invalidate(); keyPreview.Invalidate(); }
         };
-        Put(parent, b, 428 + slot % 2 * 207, 98 + slot / 2 * 40);
+        Put(parent, b, 16 + slot % 2 * 204, 144 + slot / 2 * 37);
     }
-    void Choice(Control parent, int x, int y, int w, string[] names, Func<int> get, Action<int> set)
+    void Pixels(Control parent, string text, int y, int min, int max, Func<int> get, Action<int> set)
     {
-        var all = new List<FlatButton>(); int each = (w + 2) / names.Length;
-        Action<int> pick = n => { for (int i = 0; i < all.Count; i++) { all[i].BackColor = i == n ? Ui.Amber : Ui.Raised; all[i].ForeColor = i == n ? Ui.Deep : Ui.Ink; } };
+        Put(parent, Txt(text, 9.5f, true), 16, y);
+        var label = new Label { ForeColor = Color.Silver, Font = new Font("Segoe UI", 9), TextAlign = ContentAlignment.MiddleRight, Bounds = new Rectangle(338, y, 80, 20) };
+        parent.Controls.Add(label);
+        parent.Controls.Add(Follow(get, v => label.Text = v + " px", new Slider { Pad = 16, Min = min, Max = max, Bounds = new Rectangle(8, y + 20, 418, 24), AccessibleName = text, Changed = v => { set(v); label.Text = v + " px"; keyPreview.Invalidate(); } }));
+    }
+    static Label Tile(Control parent, string title, int x)
+    {
+        var t = new Card { Bounds = new Rectangle(x, 298, 138, 56) }; parent.Controls.Add(t);
+        var value = Txt("", 10, true);
+        Put(t, Txt(title, 8, false), 10, 7); Put(t, value, 9, 26);
+        return value;
+    }
+    void Segments(Control parent, int y, string[] names, Func<int> get, Action<int> set)
+    {
+        var frame = new Card { Bounds = new Rectangle(16, y, 442, 36) }; parent.Controls.Add(frame);
+        var all = new List<RoundButton>(); int w = 434 / names.Length;
+        Action<int> pick = n => { for (int i = 0; i < all.Count; i++) { all[i].BackColor = i == n ? Ui.Accent : Card.Fill; all[i].ForeColor = i == n ? Color.Black : Color.Silver; } };
         for (int i = 0; i < names.Length; i++)
         {
             int n = i;
-            var b = Btn(names[i], () => { pick(n); set(n); }, each - 2, false); b.Font = new Font("Segoe UI", 9.5f);
-            all.Add(b); Put(parent, b, x + i * each, y);
+            var b = Btn(names[i], () => { pick(n); set(n); }, w - 2, false); b.Height = 28;
+            all.Add(b); Put(frame, b, 4 + i * w, 4);
         }
         refresh.Add(() => pick(get())); pick(get());
     }
@@ -839,10 +1021,10 @@ class MainForm : Form
             updateButton.Enabled = true;
             if (latest <= Updater.Current) { if (asked) updateText.Text = "You have the latest version."; return; }
             newVersion = latest;
-            updateButton.Text = "Update to " + latest; updateButton.BackColor = Ui.Amber; updateButton.ForeColor = Ui.Deep;
+            updateButton.Text = "Update to " + latest; updateButton.BackColor = Ui.Accent; updateButton.ForeColor = Color.Black;
             updateText.Text = "Version " + latest + " is ready. The app restarts itself when it's done.";
-            status.Text = "Update available: version " + latest + ". Open the last tab to install it.";
-            tabs[HelpPage].Text = "Update ready"; LayoutTabs();
+            status.Text = "Update available: version " + latest + ". Open Settings to install it.";
+            Badge(8, "New");
         }, asked ? "Could not check for updates" : null);
     }
     // Runs work off the window thread, then done on it. Failures are shown unless failText is null.
@@ -861,32 +1043,53 @@ class MainForm : Form
         });
         t.IsBackground = true; t.Start();
     }
-    Panel profileList; List<string> profileNames = new List<string>();
+    Panel profileList; ProfileButton profileButton; List<string> profileNames = new List<string>();
     void ListProfiles()
     {
         profileNames = Profiles.All();
-        var shown = Profiles.Active;
-        tabs[ProfilePage].Text = "Profile: " + (shown.Length > 14 ? shown.Substring(0, 13) + "\u2026" : shown); LayoutTabs();
+        profileButton.Text = Profiles.Active; profileButton.AccessibleName = "Profile " + Profiles.Active;
         profileList.SuspendLayout();
         while (profileList.Controls.Count > 0) profileList.Controls[0].Dispose();
         for (int i = 0; i < profileNames.Count; i++)
         {
             var name = profileNames[i]; bool active = name == Profiles.Active;
-            var row = new Panel { Bounds = new Rectangle(0, i * 56, 812, 52), BackColor = active ? Ui.Raised : Ui.Deep }; profileList.Controls.Add(row);
-            Head(row, name, 18, 13);
-            if (active) Put(row, Txt("In use", 10, true), 556, 16);
-            else Put(row, Small("Use", () => UseProfile(name)), 546, 10);
-            var rename = Small("Rename", () => { var n = AskName("Rename " + name, name); if (n != null && n != name) Try(() => Profiles.Rename(name, n)); });
-            if (active) rename.BackColor = Ui.Ground;
-            Put(row, rename, 634, 10);
-            if (!active) Put(row, Small("Delete", () =>
+            var row = new Card { Bounds = new Rectangle(0, i * 58, 736, 50) }; profileList.Controls.Add(row);
+            var title = Txt(name, 10.5f, true); title.UseMnemonic = false; Put(row, title, 16, 14);
+            if (active) Put(row, new Chip("Active", 84, 30) { ForeColor = Ui.Accent, Fill = Ui.Tint }, 440, 10);
+            else Put(row, Small("Use", () => UseProfile(name), true), 440, 10);
+            Put(row, Small("Rename", () => { var n = AskName("Rename " + name, name); if (n != null && n != name) Try(() => Profiles.Rename(name, n)); }, false), 536, 10);
+            var delete = Small("Delete", () =>
             {
                 if (MessageBox.Show(this, "Delete the profile \"" + name + "\" with its moves and settings? This can't be undone.", "Delete profile", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes) Try(() => Profiles.Delete(name));
-            }), 722, 10);
+            }, false);
+            if (!active) Put(row, delete, 632, 10);
         }
         profileList.ResumeLayout();
     }
-    static FlatButton Small(string text, Action act) { var b = Btn(text, act, 82, false); b.Height = 32; return b; }
+    ContextMenuStrip profileMenu;
+    void ProfileMenu()
+    {
+        BuildProfileMenu();
+        profileButton.Open = true; profileButton.Invalidate();
+        profileMenu.Show(profileButton, new Point(0, -4), ToolStripDropDownDirection.AboveRight);
+    }
+    void BuildProfileMenu()
+    {
+        if (profileMenu != null) profileMenu.Dispose();
+        profileMenu = new ContextMenuStrip { Renderer = new DarkMenu(), ShowImageMargin = false, Font = Font, ForeColor = Color.White, MinimumSize = new Size(180, 0), Padding = new Padding(0, 4, 0, 4) };
+        Action<string, Color, Action> add = (text, color, act) =>
+        {
+            var item = new ToolStripMenuItem(text.Replace("&", "&&")) { ForeColor = color, AutoSize = false, Size = new Size(178, 32), TextAlign = ContentAlignment.MiddleLeft };
+            item.Click += (s, e) => act();
+            profileMenu.Items.Add(item);
+        };
+        foreach (var n in profileNames) { var name = n; add(name, name == Profiles.Active ? Ui.Accent : Color.White, () => UseProfile(name)); }
+        profileMenu.Items.Add(new ToolStripSeparator());
+        add("Manage profiles", Color.Silver, () => ShowPage(7));
+        profileMenu.Closed += (s, e) => { profileButton.Open = false; profileButton.Invalidate(); };
+    }
+    public void DrawMenu(Bitmap b) { BuildProfileMenu(); profileMenu.CreateControl(); profileMenu.PerformLayout(); profileMenu.Size = profileMenu.PreferredSize; profileMenu.DrawToBitmap(b, new Rectangle(14, 360, profileMenu.Width, profileMenu.Height)); }
+    static RoundButton Small(string text, Action act, bool main) { var b = Btn(text, act, 84, main); b.Height = 30; return b; }
 
     // Runs a profile change, shows what went wrong if it fails, and redraws the list once the click is over.
     void Try(Action act)
@@ -899,7 +1102,7 @@ class MainForm : Form
     }
     void NewProfile(string name)
     {
-        SaveMoves(); SaveSettings();
+        SaveSettings();
         Profiles.Create(name); // starts as a copy of the current one
         UseProfile(name);
     }
@@ -914,13 +1117,13 @@ class MainForm : Form
         if (finding || testing) { status.Text = "Wait for the reading to finish first."; return; }
         Try(() =>
         {
-            SaveMoves(); SaveSettings();
+            SaveSettings();
             Profiles.Use(name);
             clickerBox.Checked = false; // never carry a running auto clicker into another setup
             cfg = Profiles.Load();
             timers.Location = cfg.TimerPos; keys.Location = cfg.KeyPos; timers.Fade = keys.Fade = cfg.Opacity / 100.0;
             lock (moves) moves.Clear();
-            LoadNames(); movesBox.Text = string.Join("\r\n", knownNames);
+            LoadNames(); ListMoves();
             if (preview.Image != null) { preview.Image.Dispose(); preview.Image = null; testText.Text = ""; }
             foreach (var r in refresh) r();
             if (watching && cfg.Area.IsEmpty) ToggleWatch();
@@ -931,9 +1134,9 @@ class MainForm : Form
     }
     string AskName(string title, string start)
     {
-        using (var f = new Form { Text = title, ClientSize = new Size(340, 112), BackColor = Ui.Ground, ForeColor = Ui.Ink, Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent })
+        using (var f = new Form { Text = title, ClientSize = new Size(340, 112), BackColor = Back, ForeColor = Color.White, Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent })
         {
-            var t = new TextBox { Text = start, MaxLength = 24, Bounds = new Rectangle(16, 18, 308, 28), BackColor = Ui.Deep, ForeColor = Ui.Ink, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Profile name" };
+            var t = new TextBox { Text = start, MaxLength = 24, Bounds = new Rectangle(16, 18, 308, 28), BackColor = Card.Edge, ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Profile name" };
             var ok = Btn("Save", () => { }, 100, true); ok.DialogResult = DialogResult.OK;
             var no = Btn("Cancel", () => { }, 100, false); no.DialogResult = DialogResult.Cancel;
             f.Controls.Add(t); Put(f, ok, 224, 60); Put(f, no, 116, 60);
@@ -952,12 +1155,12 @@ class MainForm : Form
             if (f.cfg.Cps != 17 || f.knownNames.Length != 2) return "old settings were not taken over";
             f.NewProfile("Fire");
             if (Profiles.Active != "Fire" || f.cfg.Cps != 17) return "new profile is not a copy";
-            f.cfg.Cps = 25; f.cfg.Voice = false; f.cfg.Toggle = true; f.timers.Location = new Point(300, 310); f.movesBox.Text = "Fireball"; f.clickerBox.Checked = true;
+            f.cfg.Cps = 25; f.cfg.Voice = false; f.cfg.Toggle = true; f.timers.Location = new Point(300, 310); f.moveBox.Text = "Fireball"; f.AddMove(); f.AddMove(); f.RemoveMove("Water Wave"); f.clickerBox.Checked = true;
             f.UseProfile("Main");
             if (f.clickerOn) return "auto clicker stayed on";
             if (f.cfg.Cps != 17 || f.SliderValue("Clicks per second") != 17 || f.cfg.Toggle || f.timers.Location != new Point(70, 80) || f.knownNames.Length != 2) return "Main was changed by Fire";
             f.UseProfile("Fire");
-            if (f.cfg.Cps != 25 || f.SliderValue("Clicks per second") != 25 || !f.cfg.Toggle || f.timers.Location != new Point(300, 310) || f.movesBox.Text != "Fireball") return "Fire was not restored";
+            if (f.cfg.Cps != 25 || f.SliderValue("Clicks per second") != 25 || !f.cfg.Toggle || f.timers.Location != new Point(300, 310) || string.Join(",", f.knownNames) != "Water Dragon,Fireball") return "Fire was not restored";
             Profiles.Rename("Fire", "Ice");
             f.cfg = Profiles.Load();
             if (Profiles.Active != "Ice" || f.cfg.Cps != 25) return "rename lost the settings";
@@ -973,7 +1176,7 @@ class MainForm : Form
     }
     int SliderValue(string name)
     {
-        foreach (var page in pages) foreach (Control c in page.Controls) if (c is Slider && c.AccessibleName == name) return ((Slider)c).Value;
+        foreach (var page in pages) foreach (Control card in page.Controls) foreach (Control c in card.Controls) if (c is Slider && c.AccessibleName == name) return ((Slider)c).Value;
         return -1;
     }
     public static void UseTestFolder()
@@ -1045,6 +1248,79 @@ class MainForm : Form
         if (other != me) Native.AttachThreadInput(me, other, false);
     }
 
+    void MakeIcon()
+    {
+        using (var b = new Bitmap(32, 32))
+        {
+            using (var g = Graphics.FromImage(b)) { g.Clear(Ui.Accent); using (var f = new Font("Segoe UI Semibold", 16)) TextRenderer.DrawText(g, "C", f, new Rectangle(0, 0, 33, 32), Ui.OnAccent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter); }
+            var old = iconHandle; iconHandle = b.GetHicon(); Icon = Icon.FromHandle(iconHandle);
+            if (old != IntPtr.Zero) Native.DestroyIcon(old);
+        }
+    }
+    IntPtr iconHandle;
+    // Gives the whole window the colors of the style in use.
+    void ApplyTheme()
+    {
+        var from = new[] { Ui.Accent, Ui.Tint, Ui.Side, Ui.Line, Card.Fill, Card.Edge, Grid.Back };
+        Ui.SetTheme(cfg.PressedColor);
+        Recolor(this, from, new[] { Ui.Accent, Ui.Tint, Ui.Side, Ui.Line, Card.Fill, Card.Edge, Grid.Back });
+        MakeIcon(); Invalidate(true);
+    }
+    static void Recolor(Control c, Color[] from, Color[] to)
+    {
+        int n = Array.IndexOf(from, c.BackColor); if (n >= 0) c.BackColor = to[n];
+        n = Array.IndexOf(from, c.ForeColor); if (n >= 0) c.ForeColor = to[n];
+        var chip = c as Chip; if (chip != null && (n = Array.IndexOf(from, chip.Fill)) >= 0) chip.Fill = to[n];
+        foreach (Control child in c.Controls) Recolor(child, from, to);
+    }
+
+    Backdrop board; string boardStamp;
+    // Every cooldown is a bar that empties as the move comes back.
+    void PaintBoard(Graphics g)
+    {
+        var list = Running();
+        using (var f = new Font("Segoe UI Semibold", 12))
+        {
+            for (int i = 0; i < list.Count && i < 7; i++)
+            {
+                var m = list[i]; double left = Math.Max(0, (m.End - DateTime.UtcNow).TotalSeconds);
+                int y = i * 56;
+                Ui.Round(g, new Rectangle(0, y, 755, 48), 8, Card.Fill);
+                Ui.Round(g, new Rectangle(0, y, Math.Max(16, (int)(755 * Math.Min(1, left / m.Total))), 48), 8, Ui.Tint);
+                var color = left <= cfg.Warn ? Ui.Accent : Color.White;
+                TextRenderer.DrawText(g, m.Name, f, new Rectangle(14, y, 580, 48), color, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g, left.ToString("0.0") + "s", f, new Rectangle(630, y, 112, 48), color, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+            }
+            if (list.Count == 0) TextRenderer.DrawText(g, cfg.Area.IsEmpty ? "Set your cooldown area first" : watching ? "Nothing on cooldown" : "Press F7, then use a move", Font, board.ClientRectangle, Color.Gray, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+    // Confirmed cooldowns, in the order they first showed up.
+    List<Move> Running()
+    {
+        List<Move> list;
+        lock (moves) list = new List<Move>(moves.Values);
+        list.RemoveAll(m => m.Seen < 2);
+        list.Sort((a, b) => a.Order.CompareTo(b.Order));
+        return list;
+    }
+    public void SettleSide() { for (int i = 0; i < 200 && StepSide(false, Point.Empty); i++) { } }
+    public void TryStyle(int rgb) { cfg.PressedColor = cfg.TextColor = rgb; }
+    public void SideCost()
+    {
+        using (var b = new Bitmap(200, 600))
+        {
+            var sw = Stopwatch.StartNew(); for (int i = 0; i < 100; i++) tabs[0].DrawToBitmap(b, tabs[0].Bounds);
+            Console.WriteLine("one sidebar row: " + sw.ElapsedMilliseconds / 100.0 + " ms");
+            sw.Restart(); for (int i = 0; i < 20; i++) { cfg.PressedColor = i; ApplyTheme(); }
+            Console.WriteLine("style change: " + sw.ElapsedMilliseconds / 20.0 + " ms");
+        }
+    }
+    public void ShowSample()
+    {
+        var now = DateTime.UtcNow;
+        SaveMoves(new[] { "Kunai Throw", "Kunai Spin", "Lightning Ripple", "Water Dragon", "Water Wave", "Fireball", "Thrusting Fireball", "Crow Illusion", "Twin Flame Dragons" });
+        lock (moves) { moves["a"] = new Move { Name = "Water Dragon", Total = 9, End = now.AddSeconds(6.4), Seen = 2, Order = 1 }; moves["b"] = new Move { Name = "Fireball", Total = 5, End = now.AddSeconds(1.9), Seen = 2, Order = 2 }; }
+    }
     void TestReading()
     {
         if (cfg.Area.IsEmpty) { status.Text = "Draw the cooldown area first."; return; }
@@ -1060,19 +1336,104 @@ class MainForm : Form
         preview.Image = shot; testText.Text = text == "" ? "Nothing was read in this box." : text;
         status.Text = "Test finished.";
     }
+    int page, readsShown; volatile int reads;
+    System.Windows.Forms.Timer glide;
+    // Runs only while something in the sidebar is moving. Behind a game it slows down to ten steps a second.
+    void WakeSide()
+    {
+        if (glide == null)
+        {
+            glide = new System.Windows.Forms.Timer();
+            glide.Tick += (s, e) => { var p = side.PointToClient(Cursor.Position); if (!StepSide(ActiveForm == this && side.ClientRectangle.Contains(p), p)) glide.Stop(); };
+        }
+        if (glide.Enabled) return;
+        glide.Interval = ActiveForm == this ? 15 : 100; glide.Start();
+    }
+    void Pulse(int row, float strength) { tabs[row].Flash = strength; tabs[row].Invalidate(); WakeSide(); }
+    void Fill(int row, double part) { int level = (int)(180 * Math.Max(0, Math.Min(1, part))); if (tabs[row].Level != level) { tabs[row].Level = level; tabs[row].Invalidate(); } }
+    static bool Ease(ref float value, float to, float speed)
+    {
+        if (value == to) return false;
+        value += (to - value) * speed; if (Math.Abs(to - value) < 0.02f) value = to;
+        return true;
+    }
+    // One frame. Returns whether anything is still moving.
+    public bool StepSide(bool inside, Point mouse)
+    {
+        float top = tabs[page].Top, bottom = tabs[page].Bottom; bool down = top > Rail.Top;
+        // The front edge moves faster than the back edge, so the highlight stretches on its way.
+        bool slid = Ease(ref Rail.Top, top, down ? 0.2f : 0.4f) | Ease(ref Rail.Bottom, bottom, down ? 0.4f : 0.2f), moving = false;
+        NavItem under = null;
+        foreach (var t in tabs) if (inside && t.Bounds.Contains(mouse)) under = t;
+        if (under != null && Rail.Hover < 0.05f) Rail.HoverY = under.Top;
+        if (under != null) slid |= Ease(ref Rail.HoverY, under.Top, 0.35f);
+        slid |= Ease(ref Rail.Hover, under != null ? 1 : 0, 0.25f);
+        foreach (var t in tabs)
+        {
+            float near = inside ? Math.Max(0, 1 - Math.Abs(mouse.Y - t.Top - t.Height / 2) / 75f) : 0;
+            float n = t.Near, flash = t.Flash;
+            bool changed = Ease(ref n, near, 0.3f) | Ease(ref flash, 0, glide != null && glide.Interval > 50 ? 0.5f : 0.09f);
+            t.Near = n; t.Flash = flash;
+            if (changed || slid) t.Invalidate();
+            moving |= changed;
+        }
+        if (slid) side.Invalidate(new Rectangle(0, tabs[0].Top, side.Width, tabs[tabs.Count - 1].Bottom - tabs[0].Top));
+        return moving || slid;
+    }
+    void Badge(int i, string text) { if (tabs[i].Badge != text) { tabs[i].Badge = text; tabs[i].Invalidate(); } }
     public void RefreshLive()
     {
-        areaText.Text = cfg.Area.IsEmpty ? "Not set yet" : cfg.Area.Width + " by " + cfg.Area.Height + " pixels";
+        if (Ui.Theme != cfg.PressedColor) ApplyTheme();
+        live.Text = watching ? "\u25CF  Watching" : "\u25CF  Paused"; live.ForeColor = watching ? Color.MediumAquamarine : Color.Orange;
+        sideState.Text = watching ? "Watching" : "Paused"; sideState.ForeColor = live.ForeColor;
+        Badge(1, cfg.Area.IsEmpty ? "" : "Set"); Badge(2, cfg.Voice ? "On" : "Off"); Badge(3, knownNames.Length.ToString());
+        Badge(7, profileNames.Count.ToString());
+        
+        int cps; lock (clicks) cps = clicks.Count;
+        // The rows follow the game: the next move coming back, your clicks, the keys you hold and each reading.
+        var list = Running(); double next = 0, soonest = double.MaxValue;
+        foreach (var m in list) { double left = (m.End - DateTime.UtcNow).TotalSeconds; if (left < soonest) { soonest = left; next = left / m.Total; } }
+        Badge(0, list.Count == 0 ? "" : list.Count.ToString()); Fill(0, next);
+        Badge(4, !clickerOn ? "Off" : cps > 0 ? cps.ToString() : "On"); Fill(4, clickerOn ? cps / 30.0 : 0);
+        Badge(5, !cfg.Keys ? "Off" : down ? "M1" : rightDown ? "M2" : "On");
+        if (reads != readsShown) { readsShown = reads; if (ActiveForm == this) Pulse(1, 0.35f); }
+        Badge(6, cfg.Timers ? "On" : "Off");
+        if (board.Visible)
+        {
+            var stamp = new System.Text.StringBuilder(watching + "|" + cfg.Area.IsEmpty + "|" + cfg.Warn);
+            foreach (var m in Running()) stamp.Append(m.Name).Append((m.End - DateTime.UtcNow).TotalSeconds.ToString("0.0"));
+            if (boardStamp != stamp.ToString()) { boardStamp = stamp.ToString(); board.Invalidate(); }
+        }
+        areaSize.Text = cfg.Area.IsEmpty ? "Not set" : cfg.Area.Width + " x " + cfg.Area.Height;
+        areaPos.Text = cfg.Area.IsEmpty ? "Not set" : cfg.Area.X + ", " + cfg.Area.Y;
         int n; lock (clicks) n = clicks.Count;
-        liveCps.Text = n + (n == 1 ? " click" : " clicks") + " in the last second";
+        if (liveCps.Text != n.ToString()) { liveCps.Text = n.ToString(); bars.Invalidate(); }
         if (previewDown != down || previewRight != rightDown) { previewDown = down; previewRight = rightDown; keyPreview.Invalidate(); }
-        if (!board.Visible) return;
-        var stamp = new System.Text.StringBuilder(watching + "|" + cfg.Area.IsEmpty + "|" + cfg.Warn);
-        foreach (var m in Running()) stamp.Append(m.Name).Append((m.End - DateTime.UtcNow).TotalSeconds.ToString("0.0"));
-        if (boardStamp != stamp.ToString()) { boardStamp = stamp.ToString(); board.Invalidate(); }
+        m1Chip.Text = down ? "M1 pressed" : "M1 released"; m2Chip.Text = rightDown ? "M2 pressed" : "M2 released";
+        bool set = !cfg.Area.IsEmpty;
+        setChip.Text = set ? "Set" : "Not set"; setChip.ForeColor = set ? Ui.Accent : Color.Orange; setChip.Fill = set ? Ui.Tint : Color.FromArgb(58, 44, 24);
     }
-    bool previewDown, previewRight;
 
+    protected override void OnPaintBackground(PaintEventArgs e) { Grid.Draw(e.Graphics, Point.Empty, e.ClipRectangle); }
+
+    // The grid follows the mouse only while it is over this window, so it costs nothing during a game.
+    public bool PreFilterMessage(ref Message m) { if (m.Msg == 0x200) MoveGlow(); return false; }
+    void MoveGlow()
+    {
+        var p = PointToClient(Cursor.Position);
+        if (Math.Abs(p.X - Grid.Mouse.X) + Math.Abs(p.Y - Grid.Mouse.Y) < 3) return;
+        if (Grid.Glow > 0) Grid.Touch(this, Grid.Mouse);
+        Grid.Mouse = p; WakeSide();
+        Grid.Touch(this, p);
+    }
+    // Fades the light in when the mouse arrives and out when it leaves.
+    void FadeGlow()
+    {
+        bool over = ClientRectangle.Contains(PointToClient(Cursor.Position)) && ActiveForm == this;
+        float next = Math.Max(0, Math.Min(1, Grid.Glow + (over ? 0.25f : -0.15f)));
+        if (next == Grid.Glow) return;
+        Grid.Glow = next; Grid.Touch(this, Grid.Mouse); WakeSide();
+    }
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -1130,7 +1491,7 @@ class MainForm : Form
         if (box.Width < 40 || box.Height < 20) return;
         box.Offset(screen.Location);
         cfg.Area = box; cfg.Save();
-        status.Text = "Area saved (" + box.Width + " x " + box.Height + "). Press F7 to start watching.";
+        status.Text = "Area saved (" + box.Width + " x " + box.Height + "). Press Start watching.";
     }
 
     // Timers run on their own clock, so quick reads are only needed while a new or changed cooldown is being confirmed.
@@ -1155,7 +1516,7 @@ class MainForm : Form
                 {
                     using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
                     taken = DateTime.UtcNow; // reading takes a while, so count from the screenshot
-                    rows = Reader.Read(shot);
+                    rows = Reader.Read(shot); if (!testing) reads++;
                     if (testing)
                     {
                         testing = false;
@@ -1205,8 +1566,47 @@ class MainForm : Form
     // A name with a letter or two misread is the same move, not a new one.
     static string Key(string name) { return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", ""); }
 
-    TextBox movesBox;
-    void SaveMoves() { File.WriteAllLines(Profiles.MovesFile, movesBox.Lines); }
+    TextBox moveBox; Panel moveList;
+    void SaveMoves(string[] names)
+    {
+        File.WriteAllLines(Profiles.MovesFile, names);
+        LoadNames(); ListMoves();
+        lock (moves) moves.Clear();
+    }
+    void AddMove()
+    {
+        var name = moveBox.Text.Trim();
+        if (Key(name).Length == 0) { status.Text = "Type the name of a move first."; return; }
+        if (Array.Exists(knownNames, k => Key(k) == Key(name))) { status.Text = name + " is already on the list."; return; }
+        Try(() =>
+        {
+            var names = new List<string>(knownNames); names.Add(name);
+            SaveMoves(names.ToArray());
+            moveBox.Text = ""; status.Text = "Added " + name + ".";
+        });
+        moveBox.Focus();
+    }
+    void RemoveMove(string name)
+    {
+        Try(() => { SaveMoves(Array.FindAll(knownNames, k => k != name)); status.Text = "Removed " + name + "."; });
+    }
+    void ListMoves()
+    {
+        var at = moveList.AutoScrollPosition;
+        moveList.SuspendLayout();
+        while (moveList.Controls.Count > 0) moveList.Controls[0].Dispose();
+        moveList.AutoScrollPosition = Point.Empty;
+        for (int i = 0; i < knownNames.Length; i++)
+        {
+            var name = knownNames[i];
+            Put(moveList, Txt(name, 10, true), 2, i * 40 + 7);
+            var remove = Btn("Remove", () => BeginInvoke((Action)(() => RemoveMove(name))), 84, false); remove.Height = 30; // after the click, as the button itself goes away
+            Put(moveList, remove, 624, i * 40 + 2);
+        }
+        if (knownNames.Length == 0) Put(moveList, Txt("No moves yet. Add the ones you use.", 10, false), 2, 7);
+        moveList.ResumeLayout();
+        moveList.AutoScrollPosition = new Point(0, -at.Y);
+    }
     string[] knownNames = new string[0];
     void LoadNames()
     {
@@ -1247,7 +1647,7 @@ class MainForm : Form
         return d[b.Length];
     }
 
-    void Say(string text) { if (cfg.Voice) voice.SpeakAsync(text); }
+    void Say(string text) { if (cfg.Voice) { voice.SpeakAsync(text); Pulse(2, 1); } }
 
     void Tick()
     {
@@ -1260,12 +1660,12 @@ class MainForm : Form
                 double left = (m.End - now).TotalSeconds;
                 // A name seen only once is usually a misread, so it is never announced.
                 if (m.Seen >= 2 && !m.Warned && cfg.Warn > 0 && left <= cfg.Warn && left > 0) { m.Warned = true; Say(m.Name + " soon"); }
-                if (left <= 0) { if (m.Seen >= 2) Say(m.Name + " ready"); moves.Remove(key); }
+                if (left <= 0) { if (m.Seen >= 2) { Say(m.Name + " ready"); Pulse(0, 1); } moves.Remove(key); }
             }
         }
         lock (clicks) clicks.RemoveAll(t => (now - t).TotalSeconds > 1);
 
-        if (WindowState != FormWindowState.Minimized) RefreshLive();
+        if (WindowState != FormWindowState.Minimized) { RefreshLive(); FadeGlow(); }
         int pid; var front = Native.GetForegroundWindow(); Native.GetWindowThreadProcessId(front, out pid);
         inGame = pid != ownId && (!cfg.RobloxOnly || IsRoblox(pid));
         CheckRightShift(front, pid);
@@ -1300,19 +1700,22 @@ class MainForm : Form
         return frontName.StartsWith("roblox");
     }
 
-    void PaintTimers(Graphics g) { PaintTimers(g, Running()); }
-    void PaintTimers(Graphics g, List<Move> list)
+    void PaintTimers(Graphics g)
     {
         float k = cfg.Scale / 100f; g.ScaleTransform(k, k); g.TranslateTransform(10, 4);
         using (var font = new Font("Segoe UI", 9, FontStyle.Bold))
         using (var red = new SolidBrush(cfg.StyleTimers ? Ui.Rgb(cfg.TextColor) : Red))
         using (var right = new StringFormat { Alignment = StringAlignment.Far })
         using (var track = new SolidBrush(Color.FromArgb(70, 70, 80)))
+        lock (moves)
         {
             int y = 6;
-            if (list.Count == 0) g.DrawString("Timers go here", font, red, 8, y);
+            if (moves.Count == 0) g.DrawString("Timers go here", font, red, 8, y);
+            var list = new List<Move>(moves.Values);
+            list.Sort((a, b) => a.Order.CompareTo(b.Order)); // rows keep their place
             foreach (var m in list)
             {
+                if (m.Seen < 2) continue;
                 double left = Math.Max(0, (m.End - DateTime.UtcNow).TotalSeconds);
                 g.DrawString(m.Name, font, red, 8, y);
                 g.DrawString(left.ToString("0.0") + "s", font, Brushes.White, new RectangleF(110, y, 102, 18), right);
@@ -1433,9 +1836,27 @@ static class Program
         {
             MainForm.UseTestFolder(); Profiles.Open(); foreach (var n in new[] { "Fire", "Water build" }) Profiles.Create(n);
             var f = new MainForm { StartPosition = FormStartPosition.Manual, Location = new Point(-4000, 0) }; f.Show();
-            f.ShowSample(); f.RefreshLive();
-            for (int i = 0; i < 7; i++)
-                using (var b = new Bitmap(f.Width, f.Height)) { f.ShowPage(i); Application.DoEvents(); f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height)); b.Save("shot" + i + ".png"); }
+            f.ShowSample();
+            f.ShowPage(8); Grid.Glow = 1; Grid.Mouse = new Point(620, 460);
+            using (var b = new Bitmap(1000, 600)) using (var g = Graphics.FromImage(b))
+            {
+                Grid.Draw(g, Point.Empty, new Rectangle(0, 0, 10, 10));
+                var area = new Rectangle(470, 310, 300, 300); var sw = Stopwatch.StartNew();
+                for (int i = 0; i < 100; i++) Grid.Draw(g, Point.Empty, area);
+                Console.WriteLine("one grid redraw: " + sw.ElapsedMilliseconds / 100.0 + " ms");
+            }
+            for (int i = 0; i < 9; i++)
+                using (var b = new Bitmap(f.Width, f.Height)) { Grid.Glow = 1; f.ShowPage(i); f.ShowSample(); f.RefreshLive(); f.SettleSide(); Application.DoEvents(); f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height)); if (i == 7) f.DrawMenu(b); b.Save("shot" + i + ".png"); }
+            int[] styles = { 0xFF2D55, 0xF2F2F2, 0x7CE04A, 0x101060 };
+            for (int i = 0; i < 4; i++)
+                using (var b = new Bitmap(f.Width, f.Height))
+                {
+                    f.TryStyle(styles[i]); f.ShowPage(i == 1 ? 6 : i == 3 ? 5 : 0); f.ShowSample(); f.RefreshLive(); f.SettleSide();
+                    if (i == 2) f.ShowPage(6);
+                    if (i > 0) for (int n = 0; n < (i == 2 ? 3 : 12); n++) f.StepSide(true, new Point(90, 160));
+                    f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height)); b.Save("shot" + (9 + i) + ".png");
+                }
+            f.SideCost();
             f.Unhook();
             return 0;
         }
