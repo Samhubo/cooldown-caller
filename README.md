@@ -8,7 +8,7 @@ A small Windows app that reads your Roblox cooldown list off the screen, shows c
 
 Get **CooldownCaller.zip** from the [latest release](https://github.com/Samhubo/cooldown-caller/releases/latest), extract it and open `CooldownCaller.exe`. It needs Windows 10 or 11 and nothing else. The app isn't signed, so Windows may show a warning the first time.
 
-To update later, open **Help** in the app and click **Check for updates**.
+To update later, open **Settings** in the app and click **Check for updates**.
 
 ## What it does
 
