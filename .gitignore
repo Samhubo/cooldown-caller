@@ -5,7 +5,7 @@
 settings.txt
 moves.txt
 selftest.txt
-shot.png
+shot*.png
 timers.png
 bench.txt
 *.tmp
