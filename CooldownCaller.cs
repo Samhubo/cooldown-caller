@@ -155,14 +155,14 @@ static class Reader
         return ink;
     }
 
-    static List<OcrWord> Words(Bitmap src, out double k)
+    static List<OcrWord> Words(Bitmap src, out double k) { using (var ink = Ink(src)) return Recognize(ink, out k); }
+    static List<OcrWord> Recognize(Bitmap ink, out double k)
     {
         if (engine == null) engine = OcrEngine.TryCreateFromLanguage(new Windows.Globalization.Language("en-US"));
         if (engine == null) engine = OcrEngine.TryCreateFromUserProfileLanguages();
         if (engine == null) throw new InvalidOperationException("Windows has no OCR language installed. Add English under Settings > Time & Language > Language.");
-        k = Math.Min(3.0, (double)OcrEngine.MaxImageDimension / Math.Max(src.Width, src.Height));
-        int w = (int)(src.Width * k), h = (int)(src.Height * k);
-        using (var ink = Ink(src))
+        k = Math.Min(3.0, (double)OcrEngine.MaxImageDimension / Math.Max(ink.Width, ink.Height));
+        int w = (int)(ink.Width * k), h = (int)(ink.Height * k);
         using (var big = new Bitmap(w, h, PixelFormat.Format32bppRgb))
         {
             using (var g = Graphics.FromImage(big))
@@ -184,11 +184,25 @@ static class Reader
         return words;
     }
 
+    class Line { public string Text; public Rectangle Box; public int Limit; } // Limit: where the next text on the same height starts
+
     // Returns the text rows found in the image, words on the same height joined left to right.
-    public static List<string> Read(Bitmap src)
+    // boxes, if given, receives where the rows with a time are.
+    public static List<string> Read(Bitmap src, List<Rectangle> boxes = null)
     {
-        double k; List<OcrWord> words;
-        lock (gate) words = Words(src, out k);
+        lock (gate)
+            using (var ink = Ink(src))
+            {
+                double k; var lines = Lines(Recognize(ink, out k), k, src.Width);
+                string name; double sec;
+                var late = lines.FindAll(l => !Parse(l.Text, out name, out sec) && Regex.Matches(l.Text, "[A-Za-z]").Count >= 4);
+                if (late.Count > 0) SecondLook(ink, late.GetRange(0, Math.Min(8, late.Count)));
+                if (boxes != null) foreach (var l in lines) if (Exact.IsMatch(l.Text)) boxes.Add(l.Box);
+                return lines.ConvertAll(l => l.Text);
+            }
+    }
+    static List<Line> Lines(List<OcrWord> words, double k, int width)
+    {
         words.Sort((a, b) => a.BoundingRect.Y.CompareTo(b.BoundingRect.Y));
         var rows = new List<List<OcrWord>>();
         foreach (var w in words)
@@ -197,20 +211,72 @@ static class Reader
             if (last != null && SameRow(w, last[0])) last.Add(w);
             else rows.Add(new List<OcrWord> { w });
         }
-        var text = new List<string>();
+        var lines = new List<Line>();
         foreach (var row in rows)
         {
             row.Sort((a, b) => a.BoundingRect.X.CompareTo(b.BoundingRect.X));
-            var line = new System.Text.StringBuilder(row[0].Text);
+            var line = new Line { Text = row[0].Text, Box = Box(row[0], k), Limit = width }; lines.Add(line);
             for (int i = 1; i < row.Count; i++)
             {
                 var a = row[i - 1]; var b = row[i];
+                // A name after a finished time or a wide gap is the next move, in lists with more than one column.
+                bool far = b.BoundingRect.X - a.BoundingRect.Right > Math.Max(a.BoundingRect.Height, b.BoundingRect.Height) * 2.5;
+                if ((far || Done.IsMatch(line.Text)) && Regex.IsMatch(b.Text, "[A-Za-z]{2}") && !TimePart.IsMatch(b.Text))
+                {
+                    line.Limit = Box(b, k).Left;
+                    line = new Line { Text = b.Text, Box = Box(b, k), Limit = width }; lines.Add(line);
+                    continue;
+                }
                 bool split = TimePart.IsMatch(a.Text) && TimePart.IsMatch(b.Text) && b.BoundingRect.X - a.BoundingRect.Right < Math.Max(a.BoundingRect.Height, b.BoundingRect.Height) * 0.45;
-                line.Append(split ? "" : " ").Append(b.Text); // "1" and "5.6s" right next to each other are one time
+                line.Text += (split ? "" : " ") + b.Text; // "1" and "5.6s" right next to each other are one time
+                line.Box = Rectangle.Union(line.Box, Box(b, k));
             }
-            text.Add(line.ToString());
         }
-        return text;
+        return lines;
+    }
+    // Short times standing far from their name are sometimes skipped. Those rows are read again,
+    // put under each other on a clean sheet with the empty space between name and time taken out.
+    static void SecondLook(Bitmap ink, List<Line> late)
+    {
+        var strips = new List<Rectangle>(); int tall = 0;
+        foreach (var l in late)
+        {
+            int pad = l.Box.Height / 4 + 2, top = Math.Max(0, l.Box.Top - pad), left = Math.Max(0, l.Box.Left - 4);
+            var r = Rectangle.FromLTRB(left, top, Math.Max(left + 1, l.Limit), Math.Min(ink.Height, l.Box.Bottom + pad));
+            strips.Add(r); tall += r.Height + 12;
+        }
+        using (var sheet = new Bitmap(ink.Width + 40, tall + 24, PixelFormat.Format32bppRgb))
+        {
+            var starts = new List<int>();
+            using (var g = Graphics.FromImage(sheet))
+            {
+                g.Clear(Color.White); int y = 12;
+                foreach (var r in strips)
+                {
+                    starts.Add(y); int x = 12, empty = 0, from = r.Left;
+                    for (int c = r.Left; c <= r.Right; c++)
+                    {
+                        bool blank = c == r.Right;
+                        if (!blank) { blank = true; for (int n = r.Top; n < r.Bottom && blank; n++) blank = ink.GetPixel(c, n).R > 110; }
+                        empty = blank ? empty + 1 : 0;
+                        if (empty == 10 || c == r.Right) // copy what came before a wide gap, then skip the rest of the gap
+                        {
+                            var part = new Rectangle(from, r.Top, c - from, r.Height);
+                            if (part.Width > 0) { g.DrawImage(ink, new Rectangle(x, y, part.Width, part.Height), part, GraphicsUnit.Pixel); x += part.Width; }
+                        }
+                        if (empty >= 10) from = c + 1;
+                    }
+                    y += r.Height + 12;
+                }
+            }
+            double k; var again = Lines(Recognize(sheet, out k), k, sheet.Width);
+            foreach (var l in again)
+            {
+                string name; double sec; if (!Parse(l.Text, out name, out sec)) continue;
+                int middle = l.Box.Top + l.Box.Height / 2, n = starts.FindLastIndex(top => top <= middle);
+                if (n >= 0) late[n].Text = l.Text;
+            }
+        }
     }
 
     // Looks for "name ... 4.5s" rows anywhere on a screenshot and returns a box around them.
@@ -277,7 +343,8 @@ static class Reader
     }
     static readonly Regex TimePart = new Regex("^(" + Digit + @"|[.,:])+[sS$]?$");
     static readonly Regex Exact = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+(?<a>" + Digit + @"{1,3})\s?[.,:]\s?(?<b>" + Digit + @")\s*[sS5$]?[.,]?$");
-    static readonly Regex Whole = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+(?<a>\d{1,3})\s*[sS$]?$");
+    static readonly Regex Whole = new Regex(@"^(?<name>.*?[A-Za-z]{2}.*?)\s+((?<a>\d{1,3})\s*[sS$]?|(?<a>" + Digit + @"{1,2})[s$])$");
+    static readonly Regex Done = new Regex(@"[A-Za-z]{2}.*\s(" + Digit + @"{1,3}\s?[.,:]\s?" + Digit + @"\s*[sS5$]?|\d{1,3}\s?[sS$])$");
     static double Number(string t)
     {
         var sb = new System.Text.StringBuilder();
@@ -439,7 +506,14 @@ class Tracker
     readonly Dictionary<string, DateTime> finished = new Dictionary<string, DateTime>();
     int count;
 
-    public static string Key(string name) { return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", ""); }
+    // The letters of a name, and any number that stands on its own: "Skill 2" is not "Skill 1".
+    public static string Key(string name)
+    {
+        var numbers = new System.Text.StringBuilder();
+        foreach (Match m in Regex.Matches(name, @"\b\d+\b")) numbers.Append(m.Value);
+        return Regex.Replace(name.ToLowerInvariant(), "[^a-z]", "") + numbers;
+    }
+    static string Number(string key) { return key.TrimStart("abcdefghijklmnopqrstuvwxyz".ToCharArray()); }
 
     public void Add(List<string> rows, DateTime taken, string[] known, int warn)
     {
@@ -512,6 +586,7 @@ class Tracker
         foreach (var m in Moves)
         {
             if (used.Contains(m.Value) || !(m.Value is Track)) continue;
+            if (Number(m.Key) != Number(key)) continue;
             int d = Math.Min(Distance(m.Key, key), Distance(Key(m.Value.Name), key));
             if (d < far) { far = d; best = (Track)m.Value; }
         }
@@ -522,14 +597,14 @@ class Tracker
     {
         if (Array.IndexOf(known, name) >= 0) return name;
         string key = Key(name), best = name; int most; heard.TryGetValue(name, out most);
-        foreach (var h in heard) if (h.Value > most && Distance(Key(h.Key), key) <= Math.Max(1, key.Length / 4)) { best = h.Key; most = h.Value; }
+        foreach (var h in heard) if (h.Value > most && Number(Key(h.Key)) == Number(key) && Distance(Key(h.Key), key) <= Math.Max(1, key.Length / 4)) { best = h.Key; most = h.Value; }
         return best;
     }
     // The closest name from the list, if one is close enough.
     public static string Closest(string name, string[] known)
     {
         string key = Key(name), best = null; int far = Math.Max(1, key.Length / 4) + 1;
-        foreach (var k in known) { int d = Distance(Key(k), key); if (d < far) { far = d; best = k.Trim(); } }
+        foreach (var k in known) { if (Number(Key(k)) != Number(key)) continue; int d = Distance(Key(k), key); if (d < far) { far = d; best = k.Trim(); } }
         return best;
     }
     // How many letters have to change to get from one word to the other.
@@ -1676,6 +1751,20 @@ class MainForm : Form, IMessageFilter
 
     // Timers run on their own clock, so quick reads are only needed while a new or changed cooldown is being confirmed.
     bool Unsettled() { lock (moves) return tracker.Unsettled(); }
+    int atEdge;
+    // Moves below or above the area are never seen. When a row sits right at its edge, there is probably more behind it.
+    public static Rectangle Grow(Rectangle area, List<Rectangle> rows, Rectangle screen)
+    {
+        if (rows.Count == 0) return area;
+        rows.Sort((a, b) => a.Top.CompareTo(b.Top));
+        int step = rows[0].Height * 3; // distance from row to row
+        for (int i = 1; i < rows.Count; i++) { int d = rows[i].Top - rows[i - 1].Top; if (d > rows[i].Height / 2) step = Math.Min(step, d); }
+        int top = area.Top, bottom = area.Bottom, most = Math.Max(area.Height, screen.Height / 2);
+        if (rows[0].Top < step * 0.8) top -= step * 2;
+        if (area.Height - rows[rows.Count - 1].Bottom < step * 0.8) bottom += step * 2;
+        top = Math.Max(top, Math.Min(area.Top, screen.Top)); bottom = Math.Min(bottom, Math.Max(area.Bottom, screen.Bottom));
+        return bottom - top > most ? area : Rectangle.FromLTRB(area.Left, top, area.Right, bottom);
+    }
     void WatchLoop()
     {
         while (!closing)
@@ -1687,12 +1776,12 @@ class MainForm : Form, IMessageFilter
             {
                 var area = cfg.Area;
                 List<string> rows;
-                DateTime taken;
+                DateTime taken; var places = new List<Rectangle>();
                 using (var shot = new Bitmap(area.Width, area.Height))
                 {
                     using (var g = Graphics.FromImage(shot)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
                     taken = DateTime.UtcNow; // reading takes a while, so count from the screenshot
-                    rows = Reader.Read(shot); if (!testing) reads++;
+                    rows = Reader.Read(shot, places); if (!testing) reads++;
                     if (testing)
                     {
                         testing = false;
@@ -1701,6 +1790,13 @@ class MainForm : Form, IMessageFilter
                     }
                 }
                 if (watching) lock (moves) tracker.Add(rows, taken, knownNames, cfg.Warn);
+                var bigger = watching ? Grow(area, places, Screen.FromRectangle(area).Bounds) : area;
+                atEdge = bigger == area ? 0 : atEdge + 1;
+                if (atEdge >= 3) // not for a single odd reading
+                {
+                    atEdge = 0;
+                    BeginInvoke((Action)(() => { if (cfg.Area == area) { cfg.Area = bigger; status.Text = "Your list reached the edge of the area, so the area was made bigger."; } }));
+                }
                 BeginInvoke((Action)(() => seen.Text = rows.Count == 0 ? "Read nothing in the area." : "Read: " + Reader.Tidy(rows, ", ")));
             }
             catch (Exception ex)
@@ -2010,6 +2106,26 @@ static class Program
         }
         var once = new Tracker(); once.Add(new List<string> { "Water Dragon 45s" }, DateTime.UtcNow, new string[0], 2);
         foreach (var m in once.Moves.Values) if (m.Seen >= 2) return "one reading was believed";
+
+        // Two moves next to each other, names that differ by a number, and a short time far from its name.
+        using (var b = new Bitmap(455, 120))
+        {
+            using (var g = Graphics.FromImage(b))
+            using (var f = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                g.Clear(Color.FromArgb(40, 60, 50)); g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                string[] text = { "Skill 1", "8.4s", "Skill 2", "3.6s", "Skill 3", "12.7s", "Fireball", "7s" };
+                for (int i = 0; i < 8; i++) g.DrawString(text[i], f, Brushes.White, i < 4 ? 10 + i * 110 : 10 + i % 2 * 380, i < 4 ? 14 : 14 + (i / 2 - 1) * 34);
+            }
+            var two = new Tracker(); var start = new DateTime(2026, 1, 1); var lines2 = Reader.Read(b);
+            two.Add(lines2, start, new string[0], 2); two.Add(lines2, start.AddSeconds(0.1), new string[0], 2);
+            int sure = 0; foreach (var m in two.Moves.Values) if (m.Seen >= 2) sure++;
+            if (sure != 4) return "a full list gave " + sure + " of 4: " + string.Join(", ", lines2.ToArray());
+        }
+        var screen = new Rectangle(0, 0, 1920, 1080); var box = new Rectangle(1400, 700, 400, 100);
+        if (MainForm.Grow(box, new List<Rectangle> { new Rectangle(5, 35, 90, 14), new Rectangle(5, 65, 90, 14) }, screen).Height <= 100) return "a list at the edge did not grow the area";
+        if (MainForm.Grow(new Rectangle(1400, 700, 400, 200), new List<Rectangle> { new Rectangle(5, 70, 90, 14), new Rectangle(5, 100, 90, 14) }, screen).Height != 200) return "the area grew for no reason";
+        if (!screen.Contains(MainForm.Grow(new Rectangle(1464, 838, 455, 241), new List<Rectangle> { new Rectangle(5, 2, 90, 14), new Rectangle(5, 220, 90, 14) }, screen))) return "the area grew off the screen";
 
         // White outlined text right over a busy, bright background that keeps changing, as in many games.
         var chance = new Random(7); var fight = new Tracker(); var time = new DateTime(2026, 1, 1);
